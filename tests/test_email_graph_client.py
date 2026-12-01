@@ -152,3 +152,50 @@ def test_normalize_message_text_body_and_missing_fields():
     assert msg["recipients"] == []
     assert msg["body_text"] == "plain text body"
     assert msg["body_html"] == ""
+
+
+def test_list_mailboxes_sends_advanced_query_headers():
+    from unittest.mock import patch, MagicMock
+    from app.email_security import graph_client as gc
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"value": []}
+    with patch.object(gc.requests, "get", return_value=resp) as g:
+        gc.list_mailboxes("tok")
+    url, kwargs = g.call_args[0][0], g.call_args[1]
+    assert kwargs["headers"]["ConsistencyLevel"] == "eventual"
+    assert "$count=true" in url
+
+
+def test_delta_messages_returns_resumable_next_link_when_pages_run_out():
+    from unittest.mock import patch, MagicMock
+    from app.email_security import graph_client as gc
+    page = MagicMock(status_code=200)
+    page.json.return_value = {"value": [{"id": "1"}], "@odata.nextLink": "https://graph/next"}
+    with patch.object(gc.requests, "get", return_value=page):
+        out = gc.delta_messages("tok", "u", "inbox", None, max_pages=2)
+    assert out["delta_link"] == "https://graph/next"
+    assert len(out["messages"]) == 2
+
+
+def test_delta_messages_initial_sync_uses_lookback_filter():
+    from datetime import datetime, timezone
+    from unittest.mock import patch, MagicMock
+    from app.email_security import graph_client as gc
+    page = MagicMock(status_code=200)
+    page.json.return_value = {"value": [], "@odata.deltaLink": "dl"}
+    with patch.object(gc.requests, "get", return_value=page) as g:
+        gc.delta_messages("tok", "u", "inbox", None, since=datetime(2026, 11, 24, tzinfo=timezone.utc))
+    assert "receivedDateTime ge 2026-11-24T00:00:00Z" in g.call_args[0][0]
+
+
+def test_normalize_message_merges_to_cc_bcc():
+    from app.email_security.graph_client import normalize_message
+    raw = {"id": "x", "from": {"emailAddress": {"address": "a@acme.com"}},
+           "toRecipients": [{"emailAddress": {"address": "b@x.com"}}],
+           "ccRecipients": [{"emailAddress": {"address": "c@x.com"}}],
+           "bccRecipients": [{"emailAddress": {"address": "d@gmail.com"}},
+                             {"emailAddress": {"address": "b@x.com"}}],
+           "hasAttachments": True}
+    m = normalize_message(raw)
+    assert m["recipients"] == ["b@x.com", "c@x.com", "d@gmail.com"]
+    assert m["has_attachments"] is True

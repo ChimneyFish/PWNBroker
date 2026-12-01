@@ -43,7 +43,20 @@
     <div class="text-muted small">Subject</div>
     <div class="font-semibold">{{ r.subject or '(no subject)' }}</div>
   </div>
-  {% if r.snippet %}
+  {% if r.attachments %}
+  <div class="mb-2">
+    <div class="text-muted small">Attachments</div>
+    <div class="small">{% for a in r.attachments | fromjson %}<span class="badge bg-secondary bg-opacity-20 text-muted me-1"><i class="bi bi-paperclip"></i> {{ a.name }}</span>{% endfor %}</div>
+  </div>
+  {% endif %}
+  {% if r.body_excerpt %}
+  <div class="mb-2">
+    <div class="text-muted small flex items-center gap-2">Message body (logged)
+      {% if r.web_link %}<a href="{{ r.web_link }}" target="_blank" rel="noopener" class="small ms-auto"><i class="bi bi-box-arrow-up-right me-1"></i>Open in Outlook</a>{% endif %}
+    </div>
+    <div class="small p-2 rounded" style="background:rgba(11,42,79,0.05);white-space:pre-wrap;max-height:320px;overflow:auto">{{ r.body_excerpt }}</div>
+  </div>
+  {% elif r.snippet %}
   <div class="mb-2">
     <div class="text-muted small">Preview</div>
     <div class="small text-muted p-2 rounded" style="background:rgba(11,42,79,0.05)">{{ r.snippet }}</div>
@@ -51,7 +64,22 @@
   {% endif %}
 </div>
 
-{% if r.is_phishing_risk %}
+{% if r.rule_hits %}
+<div class="form-card mb-4" style="border-left:3px solid var(--accent)">
+  <div class="font-semibold mb-3"><i class="bi bi-sliders me-2 text-primary"></i>Detection Models Matched</div>
+  {% for h in r.rule_hits | fromjson %}
+  <div class="mb-2 flex items-start gap-2">
+    <span class="badge-severity sev-{{ h.severity }}">{{ h.severity }}</span>
+    <div>
+      <a href="{{ url_for('email_security.alerts', rule=h.rule_id, status='all') }}" class="font-semibold small">{{ h.rule_name }}</a>
+      <div class="small text-muted">{{ h.summary }}</div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if r.is_phishing_risk and r.phishing_detail %}
 {% set p = r.phishing_detail | fromjson %}
 <div class="form-card mb-4" style="border-left:3px solid var(--critical)">
   <div class="font-semibold mb-2"><i class="bi bi-shield-x text-danger me-2"></i>Phishing Signals</div>
@@ -72,7 +100,7 @@
 </div>
 {% endif %}
 
-{% if r.is_dlp_risk %}
+{% if r.is_dlp_risk and r.dlp_detail %}
 {% set d = r.dlp_detail | fromjson %}
 <div class="form-card mb-4" style="border-left:3px solid rgba(217,119,6,0.6)">
   <div class="font-semibold mb-2"><i class="bi bi-usb-drive text-warning me-2"></i>Personal Email / Data Loss Signal</div>
@@ -82,7 +110,7 @@
 </div>
 {% endif %}
 
-{% if r.is_shadow_it %}
+{% if r.is_shadow_it and r.shadow_it_detail %}
 {% set s = r.shadow_it_detail | fromjson %}
 <div class="form-card mb-4" style="border-left:3px solid #7c3aed">
   <div class="font-semibold mb-2"><i class="bi bi-cloud-plus me-2" style="color:#6d28d9"></i>Shadow IT Signal</div>

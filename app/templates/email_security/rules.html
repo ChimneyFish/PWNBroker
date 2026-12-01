@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}Detection Models — PwnBroker{% endblock %}
+{% block page_title %}Email Detection Models{% endblock %}
+
+{% block header_actions %}
+<a href="{{ url_for('email_security.index') }}" class="btn btn-sm btn-outline-secondary">
+  <i class="bi bi-arrow-left me-1"></i>Email Security
+</a>
+{% if current_user.is_admin %}
+<div class="dropdown" style="display:inline-block;position:relative">
+  <a href="#" class="btn btn-sm btn-primary dropdown-toggle" data-toggle="dropdown">
+    <i class="bi bi-plus-lg me-1"></i>Add Model
+  </a>
+  <div class="dropdown-menu dropdown-menu-end" style="min-width:300px">
+    {% for key, t in rule_types.items() %}
+    <a class="dropdown-item" href="{{ url_for('email_security.rule_new', type=key) }}">
+      <div class="font-semibold small">{{ t.label }}</div>
+    </a>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+
+<p class="text-muted small mb-4">
+  Every message in every monitored mailbox, inbound and sent, is checked against each enabled model.
+  A match logs the email as an alert in the <a href="{{ url_for('email_security.alerts') }}">review queue</a>,
+  and can also send an email notification. The built-in phishing check (threat-intel reputation, spoofed brands,
+  deceptive links) always runs alongside these.
+</p>
+
+{% if not rules %}
+<div class="form-card text-center py-12 text-muted">
+  <i class="bi bi-sliders text-4xl block mb-2 opacity-50"></i>
+  No detection models. Use <strong>Add Model</strong> to create one.
+</div>
+{% else %}
+<div class="data-table mb-6">
+  <table class="table table-dark table-hover mb-0">
+    <thead>
+      <tr><th style="width:70px">On</th><th>Model</th><th>Type</th><th>Category</th><th>Severity</th>
+          <th>Alerts</th><th>Last hit</th><th style="width:150px"></th></tr>
+    </thead>
+    <tbody>
+      {% for r in rules %}
+      <tr>
+        <td>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" {% if r.enabled %}checked{% endif %}
+                   {% if not current_user.is_admin %}disabled{% endif %}
+                   onchange="toggleRule({{ r.id }}, this)" aria-label="Enable {{ r.name }}">
+          </div>
+        </td>
+        <td>
+          <div class="font-semibold small">{{ r.name }}
+            {% if r.notify %}<i class="bi bi-bell-fill text-info ms-1" title="Sends an email notification"></i>{% endif %}
+          </div>
+          {% if r.description %}<div class="text-muted" style="font-size:0.75rem">{{ r.description }}</div>{% endif %}
+        </td>
+        <td class="small text-muted">{{ rule_types[r.rule_type].label if r.rule_type in rule_types else r.rule_type }}</td>
+        <td class="small">{{ categories.get(r.category, r.category) }}</td>
+        <td><span class="badge-severity sev-{{ r.severity }}">{{ r.severity }}</span></td>
+        <td class="small">
+          {% if r.hit_count %}<a href="{{ url_for('email_security.alerts', rule=r.id, status='all') }}">{{ r.hit_count }}</a>{% else %}<span class="text-muted">0</span>{% endif %}
+        </td>
+        <td class="small text-muted">{{ r.last_hit_at | localdt('%Y-%m-%d %H:%M') if r.last_hit_at else '—' }}</td>
+        <td class="text-end" style="white-space:nowrap">
+          {% if current_user.is_admin %}
+          <a href="{{ url_for('email_security.rule_edit', rule_id=r.id) }}" class="btn btn-sm btn-outline-secondary py-0 px-2">Edit</a>
+          <form method="POST" action="{{ url_for('email_security.rule_delete', rule_id=r.id) }}" class="d-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" onclick="armDelete(this)">Delete</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<div class="row g-4">
+  <!-- Tester -->
+  <div class="col-lg-7">
+    <div class="form-card">
+      <div class="font-semibold mb-1"><i class="bi bi-flask me-2 text-primary"></i>Test a message</div>
+      <p class="text-muted small mb-3">Check a sample email against your enabled models before relying on them. Nothing is stored.</p>
+      <div class="row g-3">
+        <div class="col-md-6">
+          <label class="form-label small">From address</label>
+          <input type="text" id="t-from" class="form-control font-monospace" placeholder="jsmith@yourco.com">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label small">From display name</label>
+          <input type="text" id="t-from-name" class="form-control" placeholder="John Smith">
+        </div>
+        <div class="col-12">
+          <label class="form-label small">To / Cc / Bcc (comma-separated)</label>
+          <input type="text" id="t-to" class="form-control font-monospace" placeholder="johnsmith4563@gmail.com">
+        </div>
+        <div class="col-12">
+          <label class="form-label small">Subject</label>
+          <input type="text" id="t-subject" class="form-control">
+        </div>
+        <div class="col-12">
+          <label class="form-label small">Body</label>
+          <textarea id="t-body" class="form-control" rows="3"></textarea>
+        </div>
+        <div class="col-md-6">
+          <label class="form-label small">Attachment file names</label>
+          <input type="text" id="t-attachments" class="form-control" placeholder="customers.xlsx">
+        </div>
+        <div class="col-md-6">
+          <label class="form-label small">Direction</label>
+          <select id="t-direction" class="form-select">
+            <option value="auto">Auto (from the sender's domain)</option>
+            <option value="outbound">Outbound (sent by an employee)</option>
+            <option value="inbound">Inbound (received)</option>
+          </select>
+        </div>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm mt-3" onclick="runRuleTest()">Run Test</button>
+      <div id="t-result" class="mt-3"></div>
+    </div>
+  </div>
+
+  <!-- Alerting settings -->
+  <div class="col-lg-5">
+    <div class="form-card">
+      <div class="font-semibold mb-1"><i class="bi bi-bell me-2 text-primary"></i>Alerting</div>
+      <p class="text-muted small mb-3">
+        Every match is logged in the Email Security alert queue. Models with <strong>Email alert</strong>
+        turned on also send a summary email to these recipients after each poll (every 10 minutes).
+      </p>
+      {% if not smtp_ok %}
+      <div class="small text-warning mb-3"><i class="bi bi-exclamation-triangle me-1"></i>
+        SMTP isn't configured. <a href="{{ url_for('settings.index') }}">Set it up in Settings → Email</a> to receive alert emails.</div>
+      {% endif %}
+      <form method="POST" action="{{ url_for('email_security.rules_settings') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label class="form-label small">Alert email recipients</label>
+        <input type="text" name="alert_email_to" class="form-control mb-3" value="{{ cfg.alert_email_to or '' }}"
+               placeholder="soc@yourco.com, security-lead@yourco.com" {% if not current_user.is_admin %}disabled{% endif %}>
+        <label class="form-label small">First-scan lookback (days)</label>
+        <input type="number" name="initial_lookback_days" min="0" max="90" class="form-control mb-1"
+               value="{{ cfg.initial_lookback_days if cfg.initial_lookback_days is not none else 7 }}"
+               {% if not current_user.is_admin %}disabled{% endif %}>
+        <div class="form-text text-muted mb-3">How much existing mail to scan when a mailbox is first connected.</div>
+        {% if current_user.is_admin %}<button type="submit" class="btn btn-sm btn-primary">Save</button>{% endif %}
+      </form>
+    </div>
+  </div>
+</div>
+
+<script>
+const CSRF = () => document.querySelector('meta[name="csrf-token"]').content;
+
+function toggleRule(id, el) {
+  fetch(`/email-security/models/${id}/toggle`, {method: 'POST', headers: {'X-CSRFToken': CSRF()}})
+    .then(r => r.json()).then(d => { el.checked = d.enabled; })
+    .catch(() => { el.checked = !el.checked; });
+}
+
+function armDelete(btn) {
+  if (btn.dataset.armed) { btn.closest('form').submit(); return; }
+  btn.dataset.armed = '1';
+  btn.textContent = 'Confirm?';
+  setTimeout(() => { delete btn.dataset.armed; btn.textContent = 'Delete'; }, 4000);
+}
+
+async function runRuleTest() {
+  const out = document.getElementById('t-result');
+  out.innerHTML = '<span class="small text-muted">Testing…</span>';
+  const v = id => document.getElementById(id).value;
+  try {
+    const d = await fetch('/email-security/models/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF()},
+      body: JSON.stringify({from: v('t-from'), from_name: v('t-from-name'), to: v('t-to'), subject: v('t-subject'),
+                            body: v('t-body'), attachments: v('t-attachments'), direction: v('t-direction')}),
+    }).then(r => r.json());
+    const ctx = `<div class="text-muted mb-2" style="font-size:0.75rem">Treated as <strong>${escHtml(d.direction)}</strong>. `
+              + `Your domains: ${escHtml(d.internal_domains.join(', ') || '(none yet)')}</div>`;
+    if (!d.hits.length) {
+      out.innerHTML = ctx + '<div class="small"><i class="bi bi-check-circle text-success me-1"></i>No enabled model matched this message.</div>';
+      return;
+    }
+    out.innerHTML = ctx + d.hits.map(h =>
+      `<div class="p-2 mb-2 rounded small" style="border:1px solid var(--border-color)">
+         <span class="badge-severity sev-${escHtml(h.severity)} me-1">${escHtml(h.severity)}</span>
+         <strong>${escHtml(h.rule_name)}</strong><div class="text-muted mt-1">${escHtml(h.summary)}</div></div>`).join('');
+  } catch (e) {
+    out.innerHTML = '<span class="small text-danger">Test failed. Check the console.</span>';
+    console.error(e);
+  }
+}
+</script>
+
+{% endblock %}

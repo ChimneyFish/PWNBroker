@@ -16,8 +16,8 @@
 {% block content %}
 
 <p class="text-muted small mb-4">
-  Tenant-wide scope: every licensed mailbox is synced in automatically. Disable individual mailboxes
-  here to exclude them without narrowing the Graph API permission grant.
+  Tenant-wide scope: every licensed mailbox is synced in automatically. Exclude individual mailboxes
+  here without narrowing the Graph API permission grant.
 </p>
 
 {% if not boxes %}
@@ -38,15 +38,17 @@
         <td class="small">{{ mb.display_name or '—' }}</td>
         <td class="small text-muted">{{ mb.last_synced_at | localdt('%Y-%m-%d %H:%M') if mb.last_synced_at else 'never' }}</td>
         <td>
-          {% if mb.enabled %}<span class="badge bg-success">Monitored</span>
-          {% else %}<span class="badge bg-secondary">Disabled</span>{% endif %}
-          {% if mb.last_error %}<span class="badge bg-danger ms-1" title="{{ mb.last_error }}">Error</span>{% endif %}
+          {% if not mb.enabled %}<span class="badge bg-secondary" title="No longer an active user in the tenant">Removed</span>
+          {% elif mb.admin_disabled %}<span class="badge bg-secondary">Excluded</span>
+          {% elif mb.has_mailbox == false %}<span class="badge bg-secondary" title="This user has no Exchange Online mailbox">No mailbox</span>
+          {% else %}<span class="badge bg-success">Monitored</span>{% endif %}
+          {% if mb.last_error and mb.has_mailbox != false %}<span class="badge bg-danger ms-1" title="{{ mb.last_error }}">Error</span>{% endif %}
         </td>
         <td>
           {% if current_user.is_admin %}
           <button class="btn btn-sm btn-outline-secondary py-0 px-2"
                   onclick="toggleMailbox({{ mb.id }})">
-            {{ 'Disable' if mb.enabled else 'Enable' }}
+            {{ 'Include' if mb.admin_disabled else 'Exclude' }}
           </button>
           {% endif %}
         </td>

@@ -11,7 +11,8 @@ _GRAPH     = "https://graph.microsoft.com/v1.0"
 _SCOPE     = "https://graph.microsoft.com/.default"
 _TIMEOUT   = 20
 
-_MESSAGE_SELECT = "id,subject,from,toRecipients,receivedDateTime,bodyPreview,body"
+_MESSAGE_SELECT = ("id,subject,from,sender,toRecipients,ccRecipients,bccRecipients,"
+                   "receivedDateTime,sentDateTime,bodyPreview,body,hasAttachments,webLink")
 
 
 def get_app_token(tenant_id, client_id, client_secret):
@@ -63,11 +64,13 @@ def list_mailboxes(token):
     Returns (mailboxes, error) — mailboxes is a list of
     {"user_id","upn","display_name"} dicts."""
     mailboxes = []
+    # `ne null` is an advanced Entra ID query: Graph rejects it unless the
+    # request carries ConsistencyLevel: eventual together with $count=true.
     url = (f"{_GRAPH}/users"
            "?$select=id,userPrincipalName,displayName,mail,accountEnabled"
-           "&$filter=accountEnabled eq true and mail ne null"
-           "&$top=999")
-    headers = {"Authorization": f"Bearer {token}"}
+           "&$filter=accountEnabled eq true and mail ne null and userType eq 'Member'"
+           "&$count=true&$top=999")
+    headers = {"Authorization": f"Bearer {token}", "ConsistencyLevel": "eventual"}
     try:
         while url:
             r = requests.get(url, headers=headers, timeout=_TIMEOUT)
@@ -86,17 +89,28 @@ def list_mailboxes(token):
         return mailboxes, str(e)
 
 
-def delta_messages(token, user_id, folder, delta_link=None, max_pages=20):
+def delta_messages(token, user_id, folder, delta_link=None, max_pages=20, since=None):
     """Fetch new/changed messages in a mailbox folder ('inbox' or 'sentitems')
     since the last delta_link, following pagination.
 
-    Returns {"messages": [...], "delta_link": <str or None>, "error": <str, optional>}.
-    Each message is Graph's raw JSON shape (mapped to our normalized dict by
-    the caller) with fields limited to _MESSAGE_SELECT.
+    `since` (datetime) bounds the *first* sync of a mailbox so connecting a
+    tenant doesn't replay years of history as fresh alerts. If a large first
+    sync runs out of pages before Graph hands back a deltaLink, the returned
+    delta_link is the nextLink to resume from — the next poll picks up where
+    this one stopped instead of starting over.
+
+    Returns {"messages": [...], "delta_link": <str or None>, "error": <str, optional>,
+    "mailbox_missing": <bool, optional>}.
     """
-    headers = {"Authorization": f"Bearer {token}", "Prefer": "outlook.body-content-type=\"html\""}
-    url = delta_link or (f"{_GRAPH}/users/{user_id}/mailFolders/{folder}/messages/delta"
-                         f"?$select={_MESSAGE_SELECT}")
+    headers = {"Authorization": f"Bearer {token}",
+               "Prefer": 'outlook.body-content-type="html", odata.maxpagesize=50'}
+    if delta_link:
+        url = delta_link
+    else:
+        url = (f"{_GRAPH}/users/{user_id}/mailFolders/{folder}/messages/delta"
+               f"?$select={_MESSAGE_SELECT}")
+        if since:
+            url += f"&$filter=receivedDateTime ge {since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
     messages = []
     new_delta_link = delta_link
 
@@ -107,30 +121,55 @@ def delta_messages(token, user_id, folder, delta_link=None, max_pages=20):
                 # Delta token expired/invalidated — caller should restart from scratch.
                 return {"messages": messages, "delta_link": None,
                         "error": "delta_gone", "resync_required": True}
+            if r.status_code == 404 and ("MailboxNotEnabledForRESTAPI" in r.text
+                                         or "ResourceNotFound" in r.text
+                                         or "MailboxNotFound" in r.text):
+                return {"messages": [], "delta_link": delta_link, "mailbox_missing": True,
+                        "error": "No Exchange Online mailbox for this user"}
             if r.status_code != 200:
                 return {"messages": messages, "delta_link": new_delta_link,
                         "error": f"HTTP {r.status_code}: {r.text[:200]}"}
             data = r.json()
             messages.extend(data.get("value", []))
             if "@odata.deltaLink" in data:
-                new_delta_link = data["@odata.deltaLink"]
-                url = None
-                break
+                return {"messages": messages, "delta_link": data["@odata.deltaLink"]}
             url = data.get("@odata.nextLink")
             if not url:
                 break
+            new_delta_link = url  # resumable checkpoint
         return {"messages": messages, "delta_link": new_delta_link}
     except Exception as e:
         return {"messages": messages, "delta_link": new_delta_link, "error": str(e)}
 
 
+def list_attachments(token, user_id, message_id):
+    """Attachment metadata (no content) for one message. Delta queries can't
+    $expand attachments, so this is only called for messages that have them
+    and only when a detection model needs file names."""
+    url = (f"{_GRAPH}/users/{user_id}/messages/{message_id}/attachments"
+           "?$select=name,contentType,size,isInline")
+    try:
+        r = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=_TIMEOUT)
+        if r.status_code != 200:
+            return []
+        return [{"name": a.get("name") or "", "content_type": a.get("contentType") or "",
+                 "size": a.get("size") or 0}
+                for a in r.json().get("value", []) if not a.get("isInline")]
+    except Exception:
+        return []
+
+
 def normalize_message(raw: dict) -> dict:
     """Map Graph's message JSON onto the flat shape analyzer.classify_message expects."""
-    frm = (raw.get("from") or {}).get("emailAddress") or {}
-    recipients = [
-        (rec.get("emailAddress") or {}).get("address", "")
-        for rec in raw.get("toRecipients") or []
-    ]
+    frm = ((raw.get("from") or raw.get("sender") or {}).get("emailAddress")) or {}
+    # To + Cc + Bcc: a Bcc to a personal address is the quietest way to
+    # exfiltrate, so it must count. (Bcc is only visible in Sent Items.)
+    recipients = []
+    for field in ("toRecipients", "ccRecipients", "bccRecipients"):
+        for rec in raw.get(field) or []:
+            addr = (rec.get("emailAddress") or {}).get("address", "")
+            if addr and addr not in recipients:
+                recipients.append(addr)
     body = raw.get("body") or {}
     body_content = body.get("content") or ""
     is_html = (body.get("contentType") or "").lower() == "html"
@@ -139,10 +178,13 @@ def normalize_message(raw: dict) -> dict:
         "id":          raw.get("id"),
         "sender_email": frm.get("address", ""),
         "sender_name":  frm.get("name", ""),
-        "recipients":   [r for r in recipients if r],
+        "recipients":   recipients,
         "subject":      raw.get("subject") or "",
         "body_html":    body_content if is_html else "",
         "body_text":    body_content if not is_html else "",
-        "received_at":  raw.get("receivedDateTime"),
+        "received_at":  raw.get("receivedDateTime") or raw.get("sentDateTime"),
         "snippet":      (raw.get("bodyPreview") or "")[:500],
+        "has_attachments": bool(raw.get("hasAttachments")),
+        "attachments":  [],
+        "web_link":     raw.get("webLink"),
     }

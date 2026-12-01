@@ -6,6 +6,9 @@
 <a href="{{ url_for('email_security.alerts') }}" class="btn btn-sm btn-primary">
   <i class="bi bi-envelope-exclamation me-1"></i>Review Alerts
 </a>
+<a href="{{ url_for('email_security.rules_list') }}" class="btn btn-sm btn-outline-secondary">
+  <i class="bi bi-sliders me-1"></i>Detection Models
+</a>
 <a href="{{ url_for('email_security.mailboxes') }}" class="btn btn-sm btn-outline-secondary">
   <i class="bi bi-inboxes me-1"></i>Mailboxes
 </a>
@@ -24,8 +27,8 @@
 {% if not cfg.enabled %}
 <div class="form-card mb-6" style="border-left:3px solid rgba(217,119,6,0.6)">
   <i class="bi bi-exclamation-triangle text-warning me-2"></i>
-  O365 email security isn't configured yet.
-  <a href="{{ url_for('settings.index') }}#o365">Add your Azure AD app credentials in Settings</a> to start monitoring mail tenant-wide.
+  Microsoft 365 isn't connected yet.
+  <a href="{{ url_for('settings.index') }}#o365">Go to Settings → Email Security and click "Connect to Microsoft 365"</a> to start monitoring every mailbox.
 </div>
 {% endif %}
 
@@ -74,6 +77,22 @@
       </div>
     </a>
   </div>
+</div>
+
+<div class="section-header mb-4">
+  <span class="section-title">Detection Models</span>
+  <a href="{{ url_for('email_security.rules_list') }}" class="small">Manage →</a>
+</div>
+<div class="flex flex-wrap gap-2 mb-6">
+  {% for m in rules %}
+  <a href="{{ url_for('email_security.alerts', rule=m.id, status='all') }}" class="form-card no-underline small flex items-center gap-2"
+     style="color:inherit;padding:0.5rem 0.85rem;{% if not m.enabled %}opacity:0.55{% endif %}">
+    <span class="badge-severity sev-{{ m.severity }}">{{ m.severity }}</span>
+    <span>{{ m.name }}</span>
+    <span class="font-semibold">{{ m.hit_count or 0 }}</span>
+    {% if not m.enabled %}<span class="text-muted">(off)</span>{% endif %}
+  </a>
+  {% endfor %}
 </div>
 
 <div class="section-header mb-4">

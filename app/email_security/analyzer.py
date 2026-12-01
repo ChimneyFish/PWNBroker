@@ -230,11 +230,17 @@ _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 
 def classify_message(message: dict, mailbox_upn: str, direction: str,
-                      internal_domains: set[str], cfg=None, reputation_fn=None) -> dict | None:
+                      internal_domains: set[str], cfg=None, reputation_fn=None,
+                      rule_hits: list[dict] | None = None) -> dict | None:
     """message: {sender_email, sender_name, recipients, subject, body_html, body_text}
     Returns None if nothing was flagged, otherwise a dict with is_phishing_risk/
     is_dlp_risk/is_shadow_it booleans, their *_detail payloads, and an overall
-    severity — ready to persist as an EmailScanResult."""
+    severity — ready to persist as an EmailScanResult.
+
+    rule_hits: output of rules.evaluate_rules(). When given (the scanner always
+    passes it), the configurable detection models replace the legacy hard-coded
+    DLP-lookalike and shadow-IT checks, and each hit's category sets the
+    matching flag. The built-in phishing reputation/heuristic check always runs."""
     body_text = message.get("body_text") or strip_html(message.get("body_html") or "")
     sender_domain = domain_of(message.get("sender_email", ""))
 
@@ -243,6 +249,9 @@ def classify_message(message: dict, mailbox_upn: str, direction: str,
         message.get("subject", ""), message.get("body_html", ""), body_text,
         reputation_fn=reputation_fn,
     )
+
+    if rule_hits is not None:
+        return _merge_rule_hits(phishing, rule_hits)
 
     dlp = None
     if direction == "outbound":
@@ -277,4 +286,24 @@ def classify_message(message: dict, mailbox_upn: str, direction: str,
         "is_shadow_it":      bool(shadow_it),
         "shadow_it_detail":  shadow_it,
         "severity":          severity,
+    }
+
+
+def _merge_rule_hits(phishing: dict | None, rule_hits: list[dict]) -> dict | None:
+    if not (phishing or rule_hits):
+        return None
+    categories = {h["category"] for h in rule_hits}
+    severity = phishing["severity"] if phishing else "info"
+    for h in rule_hits:
+        if _SEVERITY_RANK.get(h["severity"], 0) > _SEVERITY_RANK[severity]:
+            severity = h["severity"]
+    return {
+        "is_phishing_risk": bool(phishing) or "phishing" in categories,
+        "phishing_detail":  phishing,
+        "is_dlp_risk":      "dlp" in categories,
+        "dlp_detail":       None,
+        "is_shadow_it":     "shadow_it" in categories,
+        "shadow_it_detail": None,
+        "severity":         severity,
+        "rule_hits":        rule_hits,
     }

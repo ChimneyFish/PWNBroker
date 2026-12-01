@@ -90,6 +90,7 @@ def build_backup_payload() -> dict:
         "configs": {},
         "paloalto_firewalls": [],
         "targets": [],
+        "email_detection_rules": [],
     }
 
     for model_name, key in _SINGLETON_CONFIGS:
@@ -102,6 +103,10 @@ def build_backup_payload() -> dict:
     ]
     payload["targets"] = [
         _row_to_dict(t) for t in models.Target.query.all()
+    ]
+    payload["email_detection_rules"] = [
+        {k: v for k, v in _row_to_dict(r).items() if k not in ("hit_count", "last_hit_at")}
+        for r in models.EmailDetectionRule.query.all()
     ]
 
     return json.loads(json.dumps(payload, default=_json_default))
@@ -270,6 +275,17 @@ def restore_backup(payload: dict) -> dict:
             _apply_row(models.Target, t, t_fields)
             db.session.add(t)
             summary["targets_created"] += 1
+
+    for r_fields in payload.get("email_detection_rules", []):
+        name = r_fields.get("name")
+        if not name:
+            continue
+        existing = models.EmailDetectionRule.query.filter_by(name=name).first()
+        if not existing:
+            existing = models.EmailDetectionRule()
+            db.session.add(existing)
+        _apply_row(models.EmailDetectionRule, existing, r_fields)
+        summary["email_rules_restored"] = summary.get("email_rules_restored", 0) + 1
 
     db.session.commit()
     return summary

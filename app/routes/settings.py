@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, available_timezones
 from flask import Blueprint, render_template, redirect, url_for, flash, request, send_file
 from flask_login import login_required, current_user
 from ..models import (EmailConfig, User, CloudConfig, AtlassianConfig, ThreatConfig, TimeConfig,
-                      SSOConfig, O365Config, BloodHoundConfig)
+                      SSOConfig, O365Config, BloodHoundConfig, MonitoredMailbox)
 from ..extensions import db
 from .. import config_backup
 from .decorators import admin_required
@@ -325,9 +325,9 @@ def index():
             client_secret = request.form.get("client_secret", "")
             if client_secret:
                 o365_cfg.client_secret = client_secret
-            o365_cfg.shadow_it_allowlist = request.form.get("shadow_it_allowlist", "").strip()
-            o365_cfg.shadow_it_keywords_extra = request.form.get("shadow_it_keywords_extra", "").strip()
-            o365_cfg.personal_domains_extra = request.form.get("personal_domains_extra", "").strip()
+            # Tuning (allowlists, keywords, domains) now lives on each detection
+            # model in Email Security → Detection Models; the legacy columns are
+            # only read once, when the default models are seeded.
             o365_cfg.created_by = o365_cfg.created_by or current_user.id
             o365_cfg.updated_at = datetime.now(timezone.utc)
             db.session.add(o365_cfg)
@@ -374,7 +374,17 @@ def index():
         saml_acs_url=url_for("auth.saml_acs", _external=True),
         saml_default_entity_id=url_for("auth.saml_metadata", _external=True),
         o365_redirect_uri=url_for("email_security.oauth_callback", _external=True),
+        o365_mailbox_count=MonitoredMailbox.query.filter_by(enabled=True).count(),
+        o365_secret_days_left=_days_until(o365_cfg.secret_expires_at),
     )
+
+
+def _days_until(dt):
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (dt - datetime.now(timezone.utc)).days
 
 
 @settings_bp.route("/test-email", methods=["POST"])

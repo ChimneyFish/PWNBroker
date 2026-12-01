@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+{% block title %}{{ 'New' if is_new else 'Edit' }} Detection Model — PwnBroker{% endblock %}
+{% block page_title %}{{ 'New Detection Model' if is_new else 'Edit Detection Model' }}{% endblock %}
+
+{% block header_actions %}
+<a href="{{ url_for('email_security.rules_list') }}" class="btn btn-sm btn-outline-secondary">
+  <i class="bi bi-arrow-left me-1"></i>Detection Models
+</a>
+{% endblock %}
+
+{% block content %}
+
+<form method="POST" action="{{ url_for('email_security.rule_new') if is_new else url_for('email_security.rule_edit', rule_id=rule.id) }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {% if is_new %}<input type="hidden" name="type" value="{{ rule.rule_type }}">{% endif %}
+
+  <div class="form-card mb-4">
+    <div class="text-muted small font-semibold mb-1">MODEL TYPE</div>
+    <div class="font-semibold">{{ spec.label }}</div>
+    <p class="small text-muted mb-0">{{ spec.summary }}</p>
+    <div class="small text-muted mt-1">
+      Checks: {{ {'outbound': 'mail sent by employees (Sent Items)', 'inbound': 'received mail (Inbox)', 'any': 'inbound and/or outbound mail'}[spec.direction] }}
+    </div>
+  </div>
+
+  <div class="form-card mb-4">
+    <div class="row g-3">
+      <div class="col-md-6">
+        <label class="form-label">Name</label>
+        <input type="text" name="name" class="form-control" value="{{ rule.name }}" required maxlength="200">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label">Category</label>
+        <select name="category" class="form-select">
+          {% for k, label in categories.items() %}
+          <option value="{{ k }}" {% if rule.category == k %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label">Severity</label>
+        <select name="severity" class="form-select">
+          {% for s in severities %}
+          <option value="{{ s }}" {% if rule.severity == s %}selected{% endif %}>{{ s | capitalize }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-12">
+        <label class="form-label">Description <span class="text-muted small">(optional)</span></label>
+        <input type="text" name="description" class="form-control" value="{{ rule.description or '' }}">
+      </div>
+      <div class="col-md-6">
+        <div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" name="enabled" id="f-enabled" {% if rule.enabled %}checked{% endif %}>
+          <label class="form-check-label" for="f-enabled">Enabled</label>
+        </div>
+      </div>
+      <div class="col-md-6">
+        <div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" name="notify" id="f-notify" {% if rule.notify %}checked{% endif %}>
+          <label class="form-check-label" for="f-notify">Email alert on match</label>
+        </div>
+        <div class="form-text text-muted">Recipients are set on the Detection Models page.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="form-card mb-4">
+    <div class="text-muted small font-semibold mb-3">SETTINGS</div>
+    <div class="row g-3">
+      {% for p in param_schema %}
+      {% set val = params.get(p.key) %}
+      <div class="{{ 'col-12' if p.type in ('list', 'multi') else 'col-md-6' }}">
+        {% if p.type == 'bool' %}
+        <div class="form-check form-switch">
+          <input class="form-check-input" type="checkbox" name="{{ p.key }}" id="p-{{ p.key }}" {% if val %}checked{% endif %}>
+          <label class="form-check-label" for="p-{{ p.key }}">{{ p.label }}</label>
+        </div>
+        {% else %}
+        <label class="form-label" for="p-{{ p.key }}">{{ p.label }}</label>
+        {% if p.type == 'int' %}
+        <input type="number" name="{{ p.key }}" id="p-{{ p.key }}" class="form-control" value="{{ val }}"
+               {% if p.min is defined %}min="{{ p.min }}"{% endif %} {% if p.max is defined %}max="{{ p.max }}"{% endif %}>
+        {% elif p.type == 'list' %}
+        <textarea name="{{ p.key }}" id="p-{{ p.key }}" class="form-control font-monospace small"
+                  rows="{{ 6 if (val | length) > 8 else 2 }}">{{ (val or []) | join('\n') }}</textarea>
+        {% elif p.type == 'choice' %}
+        <select name="{{ p.key }}" id="p-{{ p.key }}" class="form-select">
+          {% for opt, label in p.options %}<option value="{{ opt }}" {% if val == opt %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+        {% elif p.type == 'multi' %}
+        <div class="row g-1">
+          {% for opt, label in p.options %}
+          <div class="col-md-6">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" name="{{ p.key }}" value="{{ opt }}" id="p-{{ p.key }}-{{ opt }}"
+                     {% if opt in (val or []) %}checked{% endif %}>
+              <label class="form-check-label small" for="p-{{ p.key }}-{{ opt }}">{{ label }}</label>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {% endif %}
+        {% if p.help %}<div class="form-text text-muted">{{ p.help }}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <button type="submit" class="btn btn-primary">{{ 'Create Model' if is_new else 'Save Model' }}</button>
+</form>
+
+{% endblock %}

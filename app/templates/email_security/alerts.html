@@ -4,16 +4,24 @@
 
 {% block content %}
 
+{% if rule %}
+<div class="form-card mb-4 flex items-center gap-2" style="border-left:3px solid var(--accent)">
+  <i class="bi bi-sliders text-primary"></i>
+  <span class="small">Showing alerts from detection model <strong>{{ rule.name }}</strong></span>
+  <a href="{{ url_for('email_security.alerts', status=status_filter) }}" class="small ms-auto">Clear</a>
+</div>
+{% endif %}
+
 <div class="form-card mb-6">
   <div class="flex flex-wrap gap-4 items-center">
     <span class="text-muted small font-semibold">FLAG</span>
     {% for f, label in [('','All'),('phishing','Phishing'),('dlp','Personal Email / DLP'),('shadow_it','Shadow IT')] %}
-    <a href="{{ url_for('email_security.alerts') }}?flag={{ f }}&status={{ status_filter }}"
+    <a href="{{ url_for('email_security.alerts') }}?flag={{ f }}&status={{ status_filter }}{% if rule %}&rule={{ rule.id }}{% endif %}"
        class="btn btn-sm {% if flag_filter == f %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
     {% endfor %}
     <span class="text-muted small font-semibold ms-4">STATUS</span>
     {% for s, label in [('new','New'),('reviewed','Reviewed'),('dismissed','Dismissed'),('escalated','Escalated'),('all','All')] %}
-    <a href="{{ url_for('email_security.alerts') }}?flag={{ flag_filter }}&status={{ s }}"
+    <a href="{{ url_for('email_security.alerts') }}?flag={{ flag_filter }}&status={{ s }}{% if rule %}&rule={{ rule.id }}{% endif %}"
        class="btn btn-sm {% if status_filter == s %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
     {% endfor %}
   </div>
@@ -28,7 +36,7 @@
 <div class="data-table">
   <table class="table table-dark table-hover mb-0">
     <thead>
-      <tr><th>Flags</th><th>Sender</th><th>Subject</th><th>Direction</th><th>Severity</th><th>Received</th><th>Status</th></tr>
+      <tr><th>Flags</th><th>Sender</th><th>Recipients</th><th>Subject</th><th>Direction</th><th>Severity</th><th>Received</th><th>Status</th></tr>
     </thead>
     <tbody>
       {% for r in results %}
@@ -39,7 +47,10 @@
           {% if r.is_shadow_it %}<span class="badge" style="background:rgba(124,58,237,0.3);color:#6d28d9;font-size:0.6rem">Shadow IT</span>{% endif %}
         </td>
         <td class="small font-monospace">{{ r.sender }}</td>
-        <td class="small">{{ r.subject | truncate(60) }}</td>
+        <td class="small font-monospace">{% set rc = (r.recipients | fromjson) if r.recipients else [] %}{{ rc[:2] | join(', ') }}{% if rc | length > 2 %} +{{ rc | length - 2 }}{% endif %}</td>
+        <td class="small">{{ r.subject | truncate(60) }}
+          {% if r.rule_hits %}<div class="text-muted" style="font-size:0.7rem"><i class="bi bi-sliders"></i> {{ (r.rule_hits | fromjson) | map(attribute='rule_name') | join(', ') }}</div>{% endif %}
+        </td>
         <td class="small text-muted">{{ r.direction }}</td>
         <td><span class="badge-severity sev-{{ r.severity }}">{{ r.severity }}</span></td>
         <td class="small text-muted">{{ r.received_at | localdt('%Y-%m-%d %H:%M') if r.received_at else '—' }}</td>

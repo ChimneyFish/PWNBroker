@@ -70,3 +70,28 @@ def _send_email(cfg, recipients, subject, attachment_bytes, filename, mime_type)
         if cfg.username:
             server.login(cfg.username, cfg.password)
         server.sendmail(cfg.sender, recipients, msg.as_string())
+
+
+def send_plain_email(recipients, subject, body_text):
+    """Send a plain-text notification through the Settings → Email (SMTP)
+    config. Must be called inside an app context. Returns an error string,
+    or None on success."""
+    cfg = EmailConfig.query.first()
+    if not (cfg and cfg.smtp_server):
+        return "SMTP is not configured (Settings → Email)."
+    if not recipients:
+        return "No recipients."
+    msg = MIMEText(body_text, "plain", "utf-8")
+    msg["From"] = cfg.sender
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    try:
+        with smtplib.SMTP(cfg.smtp_server, cfg.smtp_port, timeout=30) as server:
+            if cfg.use_tls:
+                server.starttls()
+            if cfg.username:
+                server.login(cfg.username, cfg.password)
+            server.sendmail(cfg.sender, recipients, msg.as_string())
+    except Exception as e:
+        return str(e)
+    return None

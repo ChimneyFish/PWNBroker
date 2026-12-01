@@ -612,6 +612,17 @@ class O365Config(db.Model):
     shadow_it_allowlist      = db.Column(db.Text)
     shadow_it_keywords_extra = db.Column(db.Text)
     personal_domains_extra   = db.Column(db.Text)
+    # Set by the one-click "Connect to Microsoft 365" flow (email_security/m365_setup.py).
+    tenant_name              = db.Column(db.String(256))
+    app_object_id            = db.Column(db.String(128))   # Entra application object id (not the client id)
+    connected_by             = db.Column(db.String(320))   # UPN of the admin who ran the connect flow
+    connected_at             = db.Column(db.DateTime)
+    secret_expires_at        = db.Column(db.DateTime)
+    # Detection-model alert emails (comma-separated) — sent via the SMTP settings.
+    alert_email_to           = db.Column(db.Text)
+    # How far back the first scan of a newly discovered mailbox reaches.
+    initial_lookback_days    = db.Column(db.Integer, default=7)
+    rules_seeded             = db.Column(db.Boolean, default=False)
     created_by               = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     updated_at               = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -622,7 +633,9 @@ class MonitoredMailbox(db.Model):
     user_id               = db.Column(db.String(128), unique=True, nullable=False)  # Graph object id
     upn                   = db.Column(db.String(256), nullable=False, index=True)
     display_name          = db.Column(db.String(256))
-    enabled               = db.Column(db.Boolean, default=True)  # per-mailbox opt-out under tenant-wide scope
+    enabled               = db.Column(db.Boolean, default=True)  # still present in the tenant (managed by sync)
+    admin_disabled        = db.Column(db.Boolean, default=False)  # per-mailbox opt-out — sync never overrides it
+    has_mailbox           = db.Column(db.Boolean, default=True)   # False when the user has no Exchange Online mailbox
     inbox_delta_link      = db.Column(db.Text)
     sentitems_delta_link  = db.Column(db.Text)
     last_synced_at        = db.Column(db.DateTime)
@@ -645,6 +658,11 @@ class EmailScanResult(db.Model):
     subject        = db.Column(db.String(500))
     received_at    = db.Column(db.DateTime)
     snippet        = db.Column(db.Text)           # truncated preview only, not the full body
+    body_excerpt   = db.Column(db.Text)           # plain-text body, capped — flagged messages only
+    attachments    = db.Column(db.Text)           # JSON list of {name, size, content_type}
+    web_link       = db.Column(db.String(2048))   # Outlook-on-the-web deep link to the message
+    rule_hits      = db.Column(db.Text)           # JSON list of detection-model matches
+    rule_ids       = db.Column(db.String(512))    # ",3,7," — lets the alert list filter by model
 
     is_phishing_risk  = db.Column(db.Boolean, default=False)
     phishing_detail   = db.Column(db.Text)         # JSON
@@ -663,6 +681,27 @@ class EmailScanResult(db.Model):
     reviewer = db.relationship("User", foreign_keys=[reviewed_by])
 
     __table_args__ = (db.UniqueConstraint("mailbox_id", "message_id", name="uq_email_scan_mailbox_message"),)
+
+
+class EmailDetectionRule(db.Model):
+    """A configurable detection model evaluated against every scanned message.
+    rule_type selects the evaluator in email_security/rules.py; params holds
+    that type's settings as JSON."""
+    __tablename__ = "email_detection_rules"
+    id           = db.Column(db.Integer, primary_key=True)
+    name         = db.Column(db.String(200), nullable=False)
+    description  = db.Column(db.Text)
+    rule_type    = db.Column(db.String(50), nullable=False)
+    category     = db.Column(db.String(20), default="dlp")      # phishing | dlp | shadow_it
+    severity     = db.Column(db.String(20), default="medium")   # critical | high | medium | low | info
+    enabled      = db.Column(db.Boolean, default=True)
+    notify       = db.Column(db.Boolean, default=False)         # email O365Config.alert_email_to on a hit
+    params       = db.Column(db.Text)                           # JSON
+    hit_count    = db.Column(db.Integer, default=0)
+    last_hit_at  = db.Column(db.DateTime)
+    created_by   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    created_at   = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at   = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 _SLA_DAYS = {"critical": 1, "high": 7, "medium": 30, "low": 90, "info": 180}

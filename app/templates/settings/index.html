@@ -712,34 +712,139 @@
     <div class="form-card" id="o365">
       <h5 class="font-bold mb-1"><i class="bi bi-envelope-exclamation me-2 text-primary"></i>Email Security (Microsoft 365)</h5>
       <p class="text-muted small mb-4">
-        Requires an Azure AD app registration with <strong>application</strong> (not delegated) Graph API
-        permissions — <code>Mail.Read</code> and <code>User.Read.All</code> — granted admin consent.
-        This scans every licensed mailbox in the tenant; scope it down in
-        <a href="{{ url_for('email_security.mailboxes') }}">Email Security → Mailboxes</a> per-inbox if needed.
+        Monitors every mailbox in your Microsoft 365 tenant (inbound and sent mail) through a read-only
+        connector app. Detection rules live in
+        <a href="{{ url_for('email_security.rules_list') }}">Email Security → Detection Models</a>.
       </p>
 
-      <!-- Quick setup: one script instead of clicking through the Azure Portal -->
-      <div class="mb-6">
-        <button type="button" class="btn btn-sm btn-outline-secondary" data-toggle="collapse" data-target="#o365-quicksetup">
-          <i class="bi bi-terminal me-1"></i>Quick Setup Script (Azure CLI) — do this once
+      {% set o365_connected = o365_cfg and o365_cfg.client_id and o365_cfg.client_secret %}
+
+      {% if o365_connected %}
+      <!-- Connected state -->
+      <div class="p-4 mb-4 rounded" style="background:rgba(19,121,140,0.05);border:1px solid var(--border-color)">
+        <div class="flex items-center gap-3 flex-wrap mb-3">
+          {% if o365_cfg.status == 'error' %}
+          <span class="badge bg-danger">Connection error</span>
+          {% elif o365_cfg.status == 'connecting' %}
+          <span class="badge bg-warning text-dark">Finishing setup…</span>
+          {% elif o365_cfg.enabled %}
+          <span class="badge bg-success">Connected</span>
+          {% else %}
+          <span class="badge bg-secondary">Connected — monitoring paused</span>
+          {% endif %}
+          <span class="font-semibold">{{ o365_cfg.tenant_name or o365_cfg.tenant_id }}</span>
+          <span class="text-muted small">{{ o365_mailbox_count }} mailbox{{ '' if o365_mailbox_count == 1 else 'es' }} monitored</span>
+        </div>
+        <div class="row g-2 small">
+          <div class="col-md-6"><span class="text-muted">Connector app (client ID):</span> <code>{{ o365_cfg.client_id }}</code></div>
+          <div class="col-md-6"><span class="text-muted">Tenant ID:</span> <code>{{ o365_cfg.tenant_id }}</code></div>
+          {% if o365_cfg.connected_by %}
+          <div class="col-md-6"><span class="text-muted">Connected by:</span> {{ o365_cfg.connected_by }}
+            {% if o365_cfg.connected_at %}on {{ o365_cfg.connected_at | localdt('%Y-%m-%d') }}{% endif %}</div>
+          {% endif %}
+          {% if o365_secret_days_left is not none %}
+          <div class="col-md-6"><span class="text-muted">Client secret expires:</span>
+            {{ o365_cfg.secret_expires_at | localdt('%Y-%m-%d') }}
+            {% if o365_secret_days_left < 30 %}<span class="text-danger font-semibold">({{ o365_secret_days_left }} days — click Reconnect to renew)</span>{% endif %}
+          </div>
+          {% endif %}
+          <div class="col-md-6"><span class="text-muted">Permissions:</span> Mail.Read, User.Read.All (application, read-only)</div>
+          {% if o365_cfg.last_mail_poll_at %}
+          <div class="col-md-6"><span class="text-muted">Last mail poll:</span> {{ o365_cfg.last_mail_poll_at | localdt('%Y-%m-%d %H:%M') }}</div>
+          {% endif %}
+        </div>
+        {% if o365_cfg.status == 'error' and o365_cfg.last_error %}
+        <div class="text-danger small mt-3">Last error: {{ o365_cfg.last_error }}</div>
+        {% endif %}
+      </div>
+
+      <div class="flex items-center gap-3 flex-wrap mb-2">
+        <form method="POST" class="d-inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="form" value="o365">
+          <input type="hidden" name="tenant_id" value="{{ o365_cfg.tenant_id }}">
+          <input type="hidden" name="client_id" value="{{ o365_cfg.client_id }}">
+          {% if not o365_cfg.enabled %}<input type="hidden" name="o365_enabled" value="on">{% endif %}
+          <button type="submit" class="btn btn-outline-secondary">
+            {% if o365_cfg.enabled %}<i class="bi bi-pause-circle me-1"></i>Pause Monitoring{% else %}<i class="bi bi-play-circle me-1"></i>Resume Monitoring{% endif %}
+          </button>
+        </form>
+        <button type="button" class="btn btn-outline-secondary" id="test-o365-btn" onclick="testO365()">Test Connection</button>
+        <button type="button" class="btn btn-outline-info" onclick="startM365Connect()" title="Sign in again to renew the client secret or repair permissions">
+          <i class="bi bi-arrow-repeat me-1"></i>Reconnect
         </button>
-        <div class="collapse mt-3" id="o365-quicksetup">
-          <div class="p-4 rounded" style="background:rgba(11,42,79,0.05);border:1px solid var(--border-color)">
-            <p class="small text-muted mb-2">
-              Creates the Azure AD app registration PWNBroker needs (own client secret, per this install — never
-              shared across installs) and grants it <code>Mail.Read</code> + <code>User.Read.All</code>. Run this
-              once in <a href="https://shell.azure.com" target="_blank" rel="noopener">Azure Cloud Shell</a> (or
-              locally with <code>az login</code>) as a Global Administrator, then paste the three printed values
-              below and Save.
-            </p>
-            <div class="position-relative">
-              <button type="button" class="btn btn-sm btn-outline-secondary position-absolute" style="top:0.5rem;right:0.5rem"
-                      onclick="copyO365Script()">Copy</button>
-              <pre class="small p-3 mb-0 rounded" id="o365-script" style="background:rgba(11,42,79,0.05);overflow-x:auto;white-space:pre">#!/usr/bin/env bash
-# Creates the PwnBroker Email Security app registration for this tenant.
+        <form method="POST" action="{{ url_for('email_security.disconnect') }}" class="d-inline" id="o365-disconnect-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="button" class="btn btn-outline-danger" onclick="confirmO365Disconnect(this)">Disconnect</button>
+        </form>
+        <span id="o365-test-status" class="small text-muted"></span>
+      </div>
+      {% else %}
+      <!-- Not connected: one-click connect -->
+      <div class="p-6 mb-4 rounded text-center" style="background:rgba(19,121,140,0.05);border:1px solid var(--border-color)">
+        <button type="button" class="btn btn-primary btn-lg" id="m365-connect-btn" onclick="startM365Connect()">
+          <i class="bi bi-microsoft me-2"></i>Connect to Microsoft 365
+        </button>
+        <p class="small text-muted mt-3 mb-0" style="max-width:640px;margin-left:auto;margin-right:auto">
+          You'll sign in on Microsoft's own page with a <strong>Global Administrator</strong> account (MFA supported).
+          PWNBroker then creates its connector app in your tenant, grants it read-only mail access, and starts
+          monitoring every mailbox. Your admin password and session are never stored, only the connector's own credentials.
+        </p>
+      </div>
+      {% endif %}
+
+      <!-- Device-code sign-in panel (shown by startM365Connect) -->
+      <div id="m365-connect-panel" class="p-6 mb-4 rounded" style="border:2px solid var(--accent);display:none">
+        <div id="m365-step-code">
+          <div class="font-semibold mb-2"><i class="bi bi-1-circle me-1"></i>Sign in to Microsoft as a Global Administrator</div>
+          <p class="small text-muted mb-3">Open the Microsoft sign-in page and enter this code:</p>
+          <div class="flex items-center gap-3 flex-wrap mb-3">
+            <code id="m365-user-code" style="font-size:1.75rem;letter-spacing:0.2em;padding:0.4rem 0.9rem;border:1px dashed var(--border-color);border-radius:6px"></code>
+            <button type="button" class="btn btn-primary" onclick="openM365Login()">
+              <i class="bi bi-box-arrow-up-right me-1"></i>Copy code &amp; open sign-in page
+            </button>
+          </div>
+          <p class="small text-muted mb-0">Sign-in page: <span id="m365-verify-uri" class="font-monospace"></span>.
+            When Microsoft asks for permission for "Microsoft Graph Command Line Tools", accept it. PWNBroker uses that
+            one-time sign-in to create its own connector app.</p>
+        </div>
+        <div class="flex items-center gap-2 mt-4 small" id="m365-status">
+          <span class="spinner-border spinner-border-sm" style="width:.85rem;height:.85rem;border-width:1.5px"></span>
+          <span id="m365-status-text">Waiting for you to sign in…</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-secondary mt-3" id="m365-cancel-btn" onclick="cancelM365Connect()">Cancel</button>
+      </div>
+
+      <!-- Advanced / manual setup -->
+      <div class="mt-4">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-toggle="collapse" data-target="#o365-manual">
+          <i class="bi bi-gear me-1"></i>Advanced: manual setup
+        </button>
+        <div class="collapse mt-3" id="o365-manual">
+          <p class="small text-muted">
+            Use this if your tenant blocks the sign-in above (for example, a Conditional Access policy that blocks
+            device-code sign-in), or if you'd rather create the app registration yourself. It needs
+            <strong>application</strong> Graph permissions <code>Mail.Read</code> and <code>User.Read.All</code> with admin consent.
+          </p>
+
+          <div class="mb-4">
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-toggle="collapse" data-target="#o365-quicksetup">
+              <i class="bi bi-terminal me-1"></i>Azure CLI setup script
+            </button>
+            <div class="collapse mt-3" id="o365-quicksetup">
+              <div class="p-4 rounded" style="background:rgba(11,42,79,0.05);border:1px solid var(--border-color)">
+                <p class="small text-muted mb-2">
+                  Run once in <a href="https://shell.azure.com" target="_blank" rel="noopener">Azure Cloud Shell</a>
+                  (or locally after <code>az login</code>) as a Global Administrator, then paste the three printed values below and Save.
+                </p>
+                <div class="position-relative">
+                  <button type="button" class="btn btn-sm btn-outline-secondary position-absolute" style="top:0.5rem;right:0.5rem"
+                          onclick="copyO365Script()">Copy</button>
+                  <pre class="small p-3 mb-0 rounded" id="o365-script" style="background:rgba(11,42,79,0.05);overflow-x:auto;white-space:pre">#!/usr/bin/env bash
+# Creates the PWNBroker Email Security app registration for this tenant.
 set -euo pipefail
 
-APP_NAME="PwnBroker Email Security"
+APP_NAME="PWNBroker Email Security"
 REDIRECT_URI="{{ o365_redirect_uri }}"
 GRAPH_APP_ID="00000003-0000-0000-c000-000000000000"
 MAIL_READ_ROLE="810c84a8-4a9e-49e6-bf7d-12d183f40d01"       # Mail.Read (Application)
@@ -757,103 +862,79 @@ SECRET=$(az ad app credential reset --id "$APP_ID" --years 2 --query password -o
 TENANT_ID=$(az account show --query tenantId -o tsv)
 
 az ad app permission admin-consent --id "$APP_ID" \
-  || echo "NOTE: admin-consent needs a Global Admin — use the 'Authorize in Microsoft' button in PwnBroker instead."
+  || echo "NOTE: admin-consent needs a Global Admin — use the 'Authorize in Microsoft' button in PWNBroker instead."
 
 echo
 echo "Tenant ID:     $TENANT_ID"
 echo "Client ID:     $APP_ID"
 echo "Client Secret: $SECRET"
 echo
-echo "Paste these into PwnBroker -> Settings -> Email Security, then Save."</pre>
+echo "Paste these into PWNBroker -> Settings -> Email Security, then Save."</pre>
+                </div>
+                <p class="small text-muted mt-3 mb-0">
+                  If your Azure app already exists, its redirect URI (Authentication → Web) must include:<br>
+                  <code>{{ o365_redirect_uri }}</code>
+                </p>
+              </div>
             </div>
-            <p class="small text-muted mt-3 mb-0">
-              If your Azure app already exists, its redirect URI (Authentication → Web) must include:<br>
-              <code>{{ o365_redirect_uri }}</code>
-            </p>
           </div>
+
+          <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="form" value="o365">
+            <div class="row g-3 mb-4">
+              <div class="col-12">
+                <div class="form-check form-switch mb-1">
+                  <input class="form-check-input" type="checkbox" name="o365_enabled" id="o365_enabled"
+                         {% if o365_cfg and o365_cfg.enabled %}checked{% endif %}>
+                  <label class="form-check-label font-semibold" for="o365_enabled">Enable Email Security</label>
+                </div>
+              </div>
+              <div class="col-md-4">
+                <label class="form-label">Tenant ID</label>
+                <input type="text" name="tenant_id" class="form-control font-monospace"
+                       value="{{ o365_cfg.tenant_id or '' if o365_cfg else '' }}"
+                       placeholder="00000000-0000-0000-0000-000000000000">
+              </div>
+              <div class="col-md-4">
+                <label class="form-label">Client (Application) ID</label>
+                <input type="text" name="client_id" class="form-control font-monospace"
+                       value="{{ o365_cfg.client_id or '' if o365_cfg else '' }}"
+                       placeholder="00000000-0000-0000-0000-000000000000">
+              </div>
+              <div class="col-md-4">
+                <label class="form-label flex items-center gap-2">
+                  Client Secret
+                  <span class="key-pill" id="pill-o365">
+                    {% if o365_cfg and o365_cfg.client_secret %}<span class="badge bg-secondary bg-opacity-30 text-info" style="font-size:0.6rem">● SET</span>{% else %}<span class="badge bg-secondary bg-opacity-20 text-muted" style="font-size:0.6rem">○ NOT SET</span>{% endif %}
+                  </span>
+                </label>
+                <input type="password" name="client_secret" class="form-control font-monospace"
+                       placeholder="Leave blank to keep current" autocomplete="new-password">
+              </div>
+            </div>
+            <div class="flex items-center gap-3 flex-wrap">
+              <button type="submit" class="btn btn-primary">Save</button>
+              {% if not o365_connected %}
+              <button type="button" class="btn btn-outline-secondary" id="test-o365-btn" onclick="testO365()">Test Connection</button>
+              {% endif %}
+              {% if o365_cfg and o365_cfg.tenant_id and o365_cfg.client_id %}
+              <a href="{{ url_for('email_security.oauth_authorize') }}" class="btn btn-outline-info">
+                <i class="bi bi-microsoft me-1"></i>Authorize in Microsoft
+              </a>
+              {% else %}
+              <button type="button" class="btn btn-outline-info" disabled title="Save Tenant ID and Client ID first">
+                <i class="bi bi-microsoft me-1"></i>Authorize in Microsoft
+              </button>
+              {% endif %}
+              {% if not o365_connected %}<span id="o365-test-status" class="small text-muted"></span>{% endif %}
+            </div>
+          </form>
+          {% if not o365_connected and o365_cfg and o365_cfg.status == 'error' and o365_cfg.last_error %}
+          <div class="text-danger small mt-3">Last error: {{ o365_cfg.last_error }}</div>
+          {% endif %}
         </div>
       </div>
-
-      <form method="POST">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <input type="hidden" name="form" value="o365">
-
-        <div class="row g-3 mb-4">
-          <div class="col-12">
-            <div class="form-check form-switch mb-1">
-              <input class="form-check-input" type="checkbox" name="o365_enabled" id="o365_enabled"
-                     {% if o365_cfg and o365_cfg.enabled %}checked{% endif %}>
-              <label class="form-check-label font-semibold" for="o365_enabled">Enable Email Security</label>
-            </div>
-          </div>
-          <div class="col-md-4">
-            <label class="form-label">Tenant ID</label>
-            <input type="text" name="tenant_id" class="form-control font-monospace"
-                   value="{{ o365_cfg.tenant_id or '' if o365_cfg else '' }}"
-                   placeholder="00000000-0000-0000-0000-000000000000">
-          </div>
-          <div class="col-md-4">
-            <label class="form-label">Client (Application) ID</label>
-            <input type="text" name="client_id" class="form-control font-monospace"
-                   value="{{ o365_cfg.client_id or '' if o365_cfg else '' }}"
-                   placeholder="00000000-0000-0000-0000-000000000000">
-          </div>
-          <div class="col-md-4">
-            <label class="form-label flex items-center gap-2">
-              Client Secret
-              <span class="key-pill" id="pill-o365">
-                {% if o365_cfg and o365_cfg.client_secret %}<span class="badge bg-secondary bg-opacity-30 text-info" style="font-size:0.6rem">● SET</span>{% else %}<span class="badge bg-secondary bg-opacity-20 text-muted" style="font-size:0.6rem">○ NOT SET</span>{% endif %}
-              </span>
-            </label>
-            <input type="password" name="client_secret" class="form-control font-monospace"
-                   placeholder="Leave blank to keep current" autocomplete="new-password">
-          </div>
-        </div>
-
-        <div class="p-4 mb-4 rounded" style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
-          <div class="font-semibold mb-3 small text-muted">TUNING (optional)</div>
-          <div class="row g-3">
-            <div class="col-md-4">
-              <label class="form-label">Shadow-IT Allowlist</label>
-              <input type="text" name="shadow_it_allowlist" class="form-control"
-                     value="{{ o365_cfg.shadow_it_allowlist or '' if o365_cfg else '' }}"
-                     placeholder="approved-vendor.com, okta.com">
-              <div class="form-text text-muted">Sender domains exempt from shadow-IT flags (already-approved SaaS).</div>
-            </div>
-            <div class="col-md-4">
-              <label class="form-label">Extra Shadow-IT Keywords</label>
-              <input type="text" name="shadow_it_keywords_extra" class="form-control"
-                     value="{{ o365_cfg.shadow_it_keywords_extra or '' if o365_cfg else '' }}"
-                     placeholder="your workspace is ready">
-            </div>
-            <div class="col-md-4">
-              <label class="form-label">Extra Personal Email Domains</label>
-              <input type="text" name="personal_domains_extra" class="form-control"
-                     value="{{ o365_cfg.personal_domains_extra or '' if o365_cfg else '' }}"
-                     placeholder="qq.com, mail.ru">
-              <div class="form-text text-muted">Added to the built-in free-webmail list used by the DLP lookalike check.</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="flex items-center gap-3 flex-wrap">
-          <button type="submit" class="btn btn-primary">Save Email Security Settings</button>
-          <button type="button" class="btn btn-outline-secondary" id="test-o365-btn" onclick="testO365()">Test Connection</button>
-          {% if o365_cfg and o365_cfg.tenant_id and o365_cfg.client_id %}
-          <a href="{{ url_for('email_security.oauth_authorize') }}" class="btn btn-outline-info">
-            <i class="bi bi-microsoft me-1"></i>Authorize in Microsoft
-          </a>
-          {% else %}
-          <button type="button" class="btn btn-outline-info" disabled title="Save Tenant ID and Client ID first">
-            <i class="bi bi-microsoft me-1"></i>Authorize in Microsoft
-          </button>
-          {% endif %}
-          <span id="o365-test-status" class="small text-muted"></span>
-        </div>
-      </form>
-      {% if o365_cfg and o365_cfg.status == 'error' and o365_cfg.last_error %}
-      <div class="text-danger small mt-3">Last error: {{ o365_cfg.last_error }}</div>
-      {% endif %}
     </div>
   </div>
 
@@ -1297,6 +1378,117 @@ async function testAllKeys() {
 function copyO365Script() {
   const text = document.getElementById('o365-script').textContent;
   navigator.clipboard.writeText(text).catch(() => {});
+}
+
+// ── Microsoft 365 one-click connect (device-code sign-in) ─────────────────────
+let m365Flow = null, m365Timer = null;
+
+function m365Post(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-CSRFToken': document.querySelector('meta[name="csrf-token"]').content},
+    body: JSON.stringify(body || {}),
+  }).then(r => r.json());
+}
+
+function m365Status(text, kind) {
+  const box = document.getElementById('m365-status');
+  const cls = kind === 'error' ? 'text-danger' : kind === 'ok' ? 'text-success' : '';
+  const icon = kind === 'error' ? '<i class="bi bi-x-circle"></i>'
+             : kind === 'ok' ? '<i class="bi bi-check-circle"></i>'
+             : '<span class="spinner-border spinner-border-sm" style="width:.85rem;height:.85rem;border-width:1.5px"></span>';
+  box.className = 'flex items-center gap-2 mt-4 small ' + cls;
+  box.innerHTML = icon + ' <span id="m365-status-text">' + escHtml(text) + '</span>';
+}
+
+async function startM365Connect() {
+  const panel = document.getElementById('m365-connect-panel');
+  const btn = document.getElementById('m365-connect-btn');
+  if (btn) btn.disabled = true;
+  panel.style.display = '';
+  document.getElementById('m365-step-code').style.display = 'none';
+  document.getElementById('m365-cancel-btn').style.display = '';
+  m365Status('Contacting Microsoft…');
+  panel.scrollIntoView({behavior: 'smooth', block: 'center'});
+
+  let data;
+  try { data = await m365Post('/email-security/connect/start'); }
+  catch (e) { data = {error: 'Could not reach PWNBroker — check the console.'}; console.error(e); }
+  if (data.error) {
+    m365Status(data.error, 'error');
+    if (btn) btn.disabled = false;
+    return;
+  }
+  m365Flow = data;
+  document.getElementById('m365-user-code').textContent = data.user_code;
+  document.getElementById('m365-verify-uri').textContent = data.verification_uri;
+  document.getElementById('m365-step-code').style.display = '';
+  m365Status('Waiting for you to sign in…');
+  m365Timer = setInterval(pollM365Connect, Math.max(data.interval, 3) * 1000);
+}
+
+function openM365Login() {
+  if (!m365Flow) return;
+  navigator.clipboard.writeText(m365Flow.user_code).catch(() => {});
+  window.open(m365Flow.verification_uri, '_blank', 'noopener');
+}
+
+let m365Polling = false;
+async function pollM365Connect() {
+  if (!m365Flow || m365Polling) return;
+  m365Polling = true;
+  try {
+    const data = await m365Post('/email-security/connect/poll', {flow_id: m365Flow.flow_id});
+    if (data.status === 'pending') return;
+    clearInterval(m365Timer);
+    if (data.status === 'connected') {
+      document.getElementById('m365-step-code').style.display = 'none';
+      document.getElementById('m365-cancel-btn').style.display = 'none';
+      m365Status(`Signed in as ${data.admin_upn}. Connector app ${data.reused ? 'updated' : 'created'} in ${data.tenant_name || 'your tenant'} `
+                 + `with ${data.granted.join(' + ')}. Discovering mailboxes (Microsoft can take a minute or two to activate a new app)…`);
+      waitForM365Ready(0);
+    } else {
+      m365Status(data.error || 'Connection failed.', 'error');
+      const btn = document.getElementById('m365-connect-btn');
+      if (btn) btn.disabled = false;
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    m365Polling = false;
+  }
+}
+
+async function waitForM365Ready(attempt) {
+  try {
+    const r = await fetch('/email-security/connect/status').then(r => r.json());
+    if (r.status === 'ok') {
+      m365Status(`Connected. Monitoring ${r.mailboxes} mailbox${r.mailboxes === 1 ? '' : 'es'}.`, 'ok');
+      setTimeout(() => { location.hash = 'o365'; location.reload(); }, 1500);
+      return;
+    }
+    if (r.status === 'error' && attempt > 20) {
+      m365Status(r.last_error || 'Setup finished, but the first mailbox sync failed.', 'error');
+      return;
+    }
+  } catch (e) { console.error(e); }
+  if (attempt > 30) { location.hash = 'o365'; location.reload(); return; }
+  setTimeout(() => waitForM365Ready(attempt + 1), 5000);
+}
+
+function cancelM365Connect() {
+  clearInterval(m365Timer);
+  m365Flow = null;
+  document.getElementById('m365-connect-panel').style.display = 'none';
+  const btn = document.getElementById('m365-connect-btn');
+  if (btn) btn.disabled = false;
+}
+
+function confirmO365Disconnect(btn) {
+  if (btn.dataset.armed) { btn.closest('form').submit(); return; }
+  btn.dataset.armed = '1';
+  btn.textContent = 'Click again to disconnect';
+  setTimeout(() => { delete btn.dataset.armed; btn.textContent = 'Disconnect'; }, 4000);
 }
 
 // ── O365 test connection ───────────────────────────────────────────────────────

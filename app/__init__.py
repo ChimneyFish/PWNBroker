@@ -201,6 +201,7 @@ def create_app(config_class=Config):
         _migrate_indexes(app)
         _migrate_encrypt_secrets(app)
         _migrate_unproven_tickets(app)
+        _seed_email_detection_rules(app)
         _seed_admin(app)
         _recover_orphaned_scans(app)
         _register_sso_providers(app)
@@ -298,6 +299,17 @@ def _migrate_vuln_ticket_scan_result_nullable(app):
         conn.execute(text(f"INSERT INTO vuln_tickets ({cols}) SELECT {cols} FROM vuln_tickets_old"))
         conn.execute(text("DROP TABLE vuln_tickets_old"))
         conn.commit()
+
+
+def _seed_email_detection_rules(app):
+    """Create the starter email detection models once, carrying over any
+    legacy Settings tuning lists before that form stops writing them."""
+    try:
+        from .email_security.rules import ensure_default_rules
+        ensure_default_rules()
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Seeding email detection models failed")
 
 
 def _migrate_columns(app):
@@ -410,6 +422,27 @@ def _migrate_columns(app):
         ],
         "evidence_files": [
             ("policy_id", "INTEGER"),
+        ],
+        "o365_config": [
+            ("tenant_name",           "VARCHAR(256)"),
+            ("app_object_id",         "VARCHAR(128)"),
+            ("connected_by",          "VARCHAR(320)"),
+            ("connected_at",          "DATETIME"),
+            ("secret_expires_at",     "DATETIME"),
+            ("alert_email_to",        "TEXT"),
+            ("initial_lookback_days", "INTEGER DEFAULT 7"),
+            ("rules_seeded",          "BOOLEAN DEFAULT 0"),
+        ],
+        "monitored_mailboxes": [
+            ("admin_disabled", "BOOLEAN DEFAULT 0"),
+            ("has_mailbox",    "BOOLEAN DEFAULT 1"),
+        ],
+        "email_scan_results": [
+            ("body_excerpt", "TEXT"),
+            ("attachments",  "TEXT"),
+            ("web_link",     "VARCHAR(2048)"),
+            ("rule_hits",    "TEXT"),
+            ("rule_ids",     "VARCHAR(512)"),
         ],
         "sso_config": [
             ("saml_enabled",       "BOOLEAN DEFAULT 0"),
