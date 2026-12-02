@@ -819,6 +819,13 @@ def user_delete(user_id):
     if u.id == current_user.id:
         flash("Cannot delete your own account.", "warning")
         return redirect(url_for("settings.index"))
+    # SQLite only honours ON DELETE SET NULL with foreign_keys enabled, so
+    # release this user's compliance controls explicitly.
+    from ..models import ComplianceControl
+    ComplianceControl.query.filter_by(assigned_to=u.id).update({"assigned_to": None},
+                                                               synchronize_session=False)
+    ComplianceControl.query.filter_by(assigned_by=u.id).update({"assigned_by": None},
+                                                               synchronize_session=False)
     db.session.delete(u)
     db.session.commit()
     flash("User deleted.", "success")

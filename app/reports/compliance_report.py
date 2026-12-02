@@ -270,12 +270,17 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
                 ctrl_block.append(desc_tbl)
 
             # Notes + assessor row
-            if notes or (a and a.assessed_at):
+            owner = getattr(ctrl, "assignee", None)
+            if notes or (a and a.assessed_at) or owner:
+                from xml.sax.saxutils import escape as _esc
                 assessor_str = ""
                 if a and a.assessed_at:
                     assessor_str = a.assessed_at.strftime("%Y-%m-%d")
                     if a.assessor:
-                        assessor_str += f" by {a.assessor.username}"
+                        assessor_str += f" by {_esc(a.assessor.username)}"
+                if owner:
+                    assessor_str = (f"<i>Owner:</i> {_esc(owner.username)}"
+                                    + (f"<br/>{assessor_str}" if assessor_str else ""))
                 detail_tbl = Table([[
                     Paragraph(f"<i>Notes:</i> {notes}" if notes else "", S["small"]),
                     Paragraph(assessor_str, S["small"]),

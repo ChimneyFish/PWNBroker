@@ -14,7 +14,6 @@
 
 {% block content %}
 
-{% set all_controls = by_cat.values() | sum(start=[]) %}
 {% set assessed    = all_controls | selectattr('assessment') | list %}
 {% set compliant   = assessed | selectattr('assessment.status','equalto','compliant') | list %}
 
@@ -46,11 +45,47 @@
   </div>
 </div>
 
+<!-- Owner filter -->
+{% set user_names = {} %}{% for u in users %}{% set _ = user_names.update({u.id: u.username}) %}{% endfor %}
+<div class="form-card mb-4">
+  <div class="flex flex-wrap gap-2 items-center">
+    <span class="text-muted small font-semibold me-2">OWNER</span>
+    {% for key, label in [('', 'All (' ~ all_controls|length ~ ')'),
+                          ('me', 'Assigned to me (' ~ owner_counts.get(current_user.id, 0) ~ ')'),
+                          ('none', 'Unassigned (' ~ owner_counts.get(None, 0) ~ ')')] %}
+    <a href="{{ url_for('grc.framework_detail', framework_id=fw.id, assignee=key or None) }}"
+       class="btn btn-sm {% if assignee == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
+    {% endfor %}
+    <select class="form-select form-select-sm" style="width:auto;max-width:220px"
+            onchange="location.href='{{ url_for('grc.framework_detail', framework_id=fw.id) }}' + (this.value ? '?assignee=' + this.value : '')"
+            aria-label="Filter by owner">
+      <option value="">Filter by person…</option>
+      {% for u in users %}
+      <option value="{{ u.id }}" {% if assignee == u.id|string %}selected{% endif %}>{{ u.username }} ({{ owner_counts.get(u.id, 0) }})</option>
+      {% endfor %}
+    </select>
+  </div>
+</div>
+
+{% if not by_cat %}
+<div class="form-card text-center py-12 text-muted">
+  <i class="bi bi-person-check text-4xl block mb-2 opacity-50"></i>
+  {% if assignee == 'me' %}No controls in this framework are assigned to you.{% else %}No controls match this filter.{% endif %}
+</div>
+{% endif %}
+
 <!-- Controls by category -->
 {% for category, controls in by_cat.items() %}
-<div class="section-header mb-2 mt-6">
+<div class="section-header mb-2 mt-6 flex items-center gap-2 flex-wrap">
   <span class="section-title">{{ category }}</span>
-  <span class="text-muted small ms-2">({{ controls | length }})</span>
+  <span class="text-muted small">({{ controls | length }})</span>
+  {% if current_user.is_admin %}
+  <select class="form-select form-select-sm ms-auto section-assign" style="width:auto;max-width:260px;font-size:0.75rem"
+          data-ids="{{ controls | map(attribute='id') | join(',') }}" aria-label="Assign section {{ category }}">
+    <option value="">Assign unassigned in section to…</option>
+    {% for u in users %}<option value="{{ u.id }}">{{ u.username }}</option>{% endfor %}
+  </select>
+  {% endif %}
 </div>
 
 <div class="data-table mb-4">
@@ -60,6 +95,7 @@
         <th style="width:100px">Control</th>
         <th>Title</th>
         <th style="width:160px">Status</th>
+        <th style="width:160px">Owner</th>
         <th>Notes</th>
         <th style="width:90px" class="text-center">Evidence</th>
         <th style="width:110px">Assessed</th>
@@ -89,6 +125,25 @@
             <option value="non_compliant"  {% if status == 'non_compliant'  %}selected{% endif %} style="color:#c62828">✗ Non-Compliant</option>
             <option value="not_applicable" {% if status == 'not_applicable' %}selected{% endif %} style="color:#64748b">— N/A</option>
           </select>
+        </td>
+        <td>
+          {% if current_user.is_admin %}
+          <select class="form-select form-select-sm owner-select" data-ctrl="{{ ctrl.id }}"
+                  style="font-size:0.75rem" aria-label="Owner of {{ ctrl.control_id }}"
+                  title="{% if ctrl.assigned_at %}Assigned {{ ctrl.assigned_at | localdt('%Y-%m-%d') }}{% if ctrl.assigner %} by {{ ctrl.assigner.username }}{% endif %}{% endif %}">
+            <option value="">— Unassigned —</option>
+            {% for u in users %}
+            <option value="{{ u.id }}" {% if ctrl.assigned_to == u.id %}selected{% endif %}>{{ u.username }}</option>
+            {% endfor %}
+            {% if ctrl.assigned_to and ctrl.assigned_to not in user_names %}
+            <option value="{{ ctrl.assigned_to }}" selected>{{ ctrl.assignee.username if ctrl.assignee else 'unknown' }} (disabled)</option>
+            {% endif %}
+          </select>
+          {% else %}
+          <span class="small {% if ctrl.assigned_to == current_user.id %}font-semibold{% else %}text-muted{% endif %}">
+            {{ ctrl.assignee.username if ctrl.assignee else '—' }}
+          </span>
+          {% endif %}
         </td>
         <td>
           <input type="text" class="form-control form-control-sm notes-input"
@@ -212,6 +267,42 @@ document.querySelectorAll('.status-select').forEach(sel => {
 });
 document.querySelectorAll('.notes-input').forEach(inp => {
   inp.addEventListener('input', () => scheduleAssess(inp.dataset.ctrl));
+});
+
+/* ── Control owners ────────────────────────────────────────────────────── */
+async function assignControls(ids, userId, onlyUnassigned) {
+  const res = await fetch('/grc/compliance/assign', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({control_ids: ids, user_id: userId || null, only_unassigned: !!onlyUnassigned}),
+  });
+  const data = await res.json().catch(() => ({ok: false, error: 'Request failed'}));
+  if (!data.ok) showToast(data.error || 'Assignment failed', 'danger');
+  return data;
+}
+
+document.querySelectorAll('.owner-select').forEach(sel => {
+  sel.dataset.prev = sel.value;
+  sel.addEventListener('change', async () => {
+    const data = await assignControls([+sel.dataset.ctrl], sel.value, false);
+    if (data.ok) { sel.dataset.prev = sel.value; sel.title = sel.value ? 'Assigned just now' : ''; }
+    else sel.value = sel.dataset.prev;
+  });
+});
+
+document.querySelectorAll('.section-assign').forEach(sel => {
+  sel.addEventListener('change', async () => {
+    if (!sel.value) return;
+    const ids = sel.dataset.ids.split(',').map(Number);
+    const data = await assignControls(ids, sel.value, true);
+    if (data.ok) {
+      data.changed.forEach(id => {
+        const s = document.querySelector(`.owner-select[data-ctrl="${id}"]`);
+        if (s) { s.value = sel.value; s.dataset.prev = sel.value; }
+      });
+      showToast(`${data.changed.length} control(s) assigned to ${data.assignee.username}`, 'success');
+    }
+    sel.value = '';
+  });
 });
 
 /* ── Evidence management ──────────────────────────────────────────────────── */

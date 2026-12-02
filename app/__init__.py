@@ -438,6 +438,11 @@ def _migrate_columns(app):
             ("comm_baseline_started_at", "DATETIME"),
             ("comm_rule_seeded",      "BOOLEAN DEFAULT 0"),
         ],
+        "compliance_controls": [
+            ("assigned_to", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+            ("assigned_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+            ("assigned_at", "DATETIME"),
+        ],
         "monitored_mailboxes": [
             ("admin_disabled", "BOOLEAN DEFAULT 0"),
             ("has_mailbox",    "BOOLEAN DEFAULT 1"),
@@ -510,6 +515,7 @@ def _migrate_indexes(app):
     from sqlalchemy import text
     indexes = [
         ("ix_paloalto_threat_logs_created_at", "paloalto_threat_logs", "created_at"),
+        ("ix_compliance_controls_assigned_to", "compliance_controls", "assigned_to"),
     ]
     with db.engine.connect() as conn:
         for index_name, table, column in indexes:

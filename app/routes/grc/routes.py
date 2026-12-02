@@ -306,7 +306,9 @@ def compliance():
             "not_assessed": total - assessed,
             "pct": round(compliant / max(total - n_a, 1) * 100),
         })
-    return render_template("grc/compliance.html", summaries=summaries)
+    my_controls = (ComplianceControl.query.filter_by(assigned_to=current_user.id)
+                   .order_by(ComplianceControl.framework_id, ComplianceControl.control_id).all())
+    return render_template("grc/compliance.html", summaries=summaries, my_controls=my_controls)
 
 
 @grc_bp.route("/compliance/<int:framework_id>")
@@ -315,10 +317,25 @@ def framework_detail(framework_id):
     _ensure_seeded()
     fw       = ComplianceFramework.query.get_or_404(framework_id)
     controls = fw.controls.all()
+
+    # ?assignee=me | none | <user id> narrows the table; the progress strip
+    # always covers the whole framework.
+    assignee = request.args.get("assignee", "")
+    shown = controls
+    if assignee == "me":
+        shown = [c for c in controls if c.assigned_to == current_user.id]
+    elif assignee == "none":
+        shown = [c for c in controls if not c.assigned_to]
+    elif assignee.isdigit():
+        shown = [c for c in controls if c.assigned_to == int(assignee)]
+
     by_cat = {}
-    for c in controls:
+    for c in shown:
         by_cat.setdefault(c.category, []).append(c)
-    users = User.query.order_by(User.username).all()
+    users = User.query.filter(User.active.isnot(False)).order_by(User.username).all()
+    owner_counts = {}
+    for c in controls:
+        owner_counts[c.assigned_to] = owner_counts.get(c.assigned_to, 0) + 1
     # Evidence counts per control for badge display
     from sqlalchemy import func
     ev_counts = dict(
@@ -328,7 +345,88 @@ def framework_detail(framework_id):
         .all()
     )
     return render_template("grc/framework_detail.html",
-                           fw=fw, by_cat=by_cat, users=users, ev_counts=ev_counts)
+                           fw=fw, by_cat=by_cat, users=users, ev_counts=ev_counts,
+                           all_controls=controls, assignee=assignee, owner_counts=owner_counts)
+
+
+@grc_bp.route("/compliance/assign", methods=["POST"])
+@login_required
+@admin_required
+def assign_controls():
+    """Assign one or more controls to a user (user_id empty/null = unassign).
+    JSON body: {"control_ids": [..], "user_id": 3}. With "only_unassigned",
+    controls that already have an owner are left alone (section bulk-assign)."""
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = [int(i) for i in body.get("control_ids") or []]
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="Invalid control ids."), 400
+    if not ids:
+        return jsonify(ok=False, error="No controls selected."), 400
+
+    user = None
+    if body.get("user_id") not in (None, "", 0, "0"):
+        try:
+            user = db.session.get(User, int(body["user_id"]))
+        except (TypeError, ValueError):
+            user = None
+        if user is None or user.active is False:
+            return jsonify(ok=False, error="That user doesn't exist or is disabled."), 400
+
+    controls = ComplianceControl.query.filter(ComplianceControl.id.in_(ids)).all()
+    if body.get("only_unassigned"):
+        controls = [c for c in controls if not c.assigned_to]
+    now = datetime.now(timezone.utc)
+    changed = []
+    for c in controls:
+        new_owner = user.id if user else None
+        if c.assigned_to == new_owner:
+            continue
+        c.assigned_to = new_owner
+        c.assigned_by = current_user.id if user else None
+        c.assigned_at = now if user else None
+        changed.append(c)
+    db.session.commit()
+
+    if changed:
+        from ...audit import log_action
+        refs = ", ".join(c.control_id or str(c.id) for c in changed[:20])
+        if len(changed) > 20:
+            refs += f" (+{len(changed) - 20} more)"
+        log_action("compliance.assign", entity_type="control",
+                   entity_id=changed[0].id if len(changed) == 1 else None,
+                   entity_name=refs,
+                   detail=f"{len(changed)} control(s) → {user.username if user else 'unassigned'}")
+        if user and user.id != current_user.id and user.email:
+            _notify_assignee(user, changed)
+
+    return jsonify(ok=True, changed=[c.id for c in changed],
+                   assignee={"id": user.id, "username": user.username} if user else None)
+
+
+def _notify_assignee(user, controls):
+    """Best-effort email to the new owner, sent off-request so a slow SMTP
+    server doesn't stall the page."""
+    app = current_app._get_current_object()
+    by = current_user.username
+    lines = [f"{by} assigned you {len(controls)} compliance control(s) in PWNBroker:", ""]
+    for c in controls[:50]:
+        lines.append(f"  {c.framework.short_name or c.framework.name}  {c.control_id}  {c.title}")
+    if len(controls) > 50:
+        lines.append(f"  …and {len(controls) - 50} more")
+    lines += ["", "See GRC → Compliance → My controls."]
+    subject = (f"[PWNBroker] Compliance control assigned: {controls[0].control_id} {controls[0].title}"
+               if len(controls) == 1 else f"[PWNBroker] {len(controls)} compliance controls assigned to you")
+    body, to = "\n".join(lines), [user.email]
+
+    def _send():
+        with app.app_context():
+            from ...email_utils.mailer import send_plain_email
+            err = send_plain_email(to, subject, body)
+            if err and "not configured" not in err:
+                app.logger.warning("Control assignment email to %s failed: %s", to[0], err)
+
+    threading.Thread(target=_send, daemon=True, name="grc-assign-mail").start()
 
 
 @grc_bp.route("/compliance/assess/<int:control_id>", methods=["POST"])

@@ -1195,8 +1195,15 @@ class ComplianceControl(db.Model):
     title        = db.Column(db.String(200), nullable=False)
     description  = db.Column(db.Text)
     category     = db.Column(db.String(100))   # Function / Domain / Clause
+    # Control owner: the user responsible for assessing / remediating it
+    assigned_to  = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"),
+                             nullable=True, index=True)
+    assigned_by  = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    assigned_at  = db.Column(db.DateTime)
     assessment   = db.relationship("ControlAssessment", uselist=False,
                                    backref="control", cascade="all, delete-orphan")
+    assignee     = db.relationship("User", foreign_keys=[assigned_to])
+    assigner     = db.relationship("User", foreign_keys=[assigned_by])
 
 
 class ControlAssessment(db.Model):
