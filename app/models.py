@@ -623,6 +623,12 @@ class O365Config(db.Model):
     # How far back the first scan of a newly discovered mailbox reaches.
     initial_lookback_days    = db.Column(db.Integer, default=7)
     rules_seeded             = db.Column(db.Boolean, default=False)
+    # Communication anomaly score (see email_security/comm_graph.py)
+    comm_half_life_days      = db.Column(db.Integer, default=30)   # how fast old contact stops counting
+    comm_regular_count       = db.Column(db.Integer, default=10)   # recent messages that make a pair "regular" (0%)
+    comm_learning_days       = db.Column(db.Integer, default=14)   # no anomaly alerts while the baseline builds
+    comm_baseline_started_at = db.Column(db.DateTime)
+    comm_rule_seeded         = db.Column(db.Boolean, default=False)
     created_by               = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     updated_at               = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
@@ -663,6 +669,8 @@ class EmailScanResult(db.Model):
     web_link       = db.Column(db.String(2048))   # Outlook-on-the-web deep link to the message
     rule_hits      = db.Column(db.Text)           # JSON list of detection-model matches
     rule_ids       = db.Column(db.String(512))    # ",3,7," — lets the alert list filter by model
+    anomaly_score  = db.Column(db.Integer)        # 0-100 communication anomaly at the time it was scanned
+    anomaly_detail = db.Column(db.Text)           # JSON list of per-pair scores
 
     is_phishing_risk  = db.Column(db.Boolean, default=False)
     phishing_detail   = db.Column(db.Text)         # JSON
@@ -702,6 +710,33 @@ class EmailDetectionRule(db.Model):
     created_by   = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at   = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at   = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class EmailCommPair(db.Model):
+    """How often two addresses have emailed each other. One row per unordered
+    pair (addr_a < addr_b). `weight` is an exponentially decayed message count
+    as of `last_seen`, so it captures both frequency and recency in one number."""
+    __tablename__ = "email_comm_pairs"
+    id          = db.Column(db.Integer, primary_key=True)
+    addr_a      = db.Column(db.String(320), nullable=False, index=True)
+    addr_b      = db.Column(db.String(320), nullable=False, index=True)
+    weight      = db.Column(db.Float, default=0.0)
+    total_count = db.Column(db.Integer, default=0)
+    a_to_b      = db.Column(db.Integer, default=0)
+    b_to_a      = db.Column(db.Integer, default=0)
+    first_seen  = db.Column(db.DateTime)
+    last_seen   = db.Column(db.DateTime, index=True)
+
+    __table_args__ = (db.UniqueConstraint("addr_a", "addr_b", name="uq_email_comm_pair"),)
+
+
+class EmailCommSeen(db.Model):
+    """Messages already counted into EmailCommPair. The delta feed re-delivers
+    a message whenever it changes (read, flagged, categorized), so without this
+    every "mark as read" would look like another email. Pruned after 60 days."""
+    __tablename__ = "email_comm_seen"
+    key     = db.Column(db.String(40), primary_key=True)   # sha1(mailbox user id + message id)
+    seen_at = db.Column(db.DateTime, index=True)
 
 
 _SLA_DAYS = {"critical": 1, "high": 7, "medium": 30, "low": 90, "info": 180}

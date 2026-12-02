@@ -432,6 +432,11 @@ def _migrate_columns(app):
             ("alert_email_to",        "TEXT"),
             ("initial_lookback_days", "INTEGER DEFAULT 7"),
             ("rules_seeded",          "BOOLEAN DEFAULT 0"),
+            ("comm_half_life_days",   "INTEGER DEFAULT 30"),
+            ("comm_regular_count",    "INTEGER DEFAULT 10"),
+            ("comm_learning_days",    "INTEGER DEFAULT 14"),
+            ("comm_baseline_started_at", "DATETIME"),
+            ("comm_rule_seeded",      "BOOLEAN DEFAULT 0"),
         ],
         "monitored_mailboxes": [
             ("admin_disabled", "BOOLEAN DEFAULT 0"),
@@ -443,6 +448,8 @@ def _migrate_columns(app):
             ("web_link",     "VARCHAR(2048)"),
             ("rule_hits",    "TEXT"),
             ("rule_ids",     "VARCHAR(512)"),
+            ("anomaly_score",  "INTEGER"),
+            ("anomaly_detail", "TEXT"),
         ],
         "sso_config": [
             ("saml_enabled",       "BOOLEAN DEFAULT 0"),

@@ -146,6 +146,28 @@ RULE_TYPES = {
              "help": "Leave empty to protect every employee, or list executives / finance staff to narrow it."},
         ],
     },
+    "comm_anomaly": {
+        "label": "Unusual communication (anomaly score)",
+        "summary": "Scores how unusual it is for the sender and recipient to be emailing, from how often they have "
+                   "before: 100% = first contact ever, 0% = they email regularly. Fires when the score reaches the "
+                   "threshold. Stays quiet during the baseline learning period after connecting.",
+        "direction": "any",
+        "default_category": "dlp",
+        "params": [
+            {"key": "min_score", "label": "Alert at anomaly score (%)", "type": "int", "default": 100,
+             "min": 1, "max": 100,
+             "help": "100 = only first-ever contact. Lower it (e.g. 70) to also catch contacts who have only "
+                     "exchanged a message or two recently."},
+            {"key": "direction", "label": "Applies to", "type": "choice", "default": "outbound",
+             "options": [("outbound", "Outbound only (employee writes to someone new)"),
+                         ("inbound", "Inbound only (someone new writes in)"),
+                         ("any", "Inbound and outbound")]},
+            {"key": "external_only", "label": "Only outside addresses", "type": "bool", "default": True,
+             "help": "Ignore new contact between two people inside the org."},
+            {"key": "require_attachment", "label": "Only when an attachment is included", "type": "bool",
+             "default": False, "help": "e.g. a first-ever email to an outside address that carries a file."},
+        ],
+    },
 }
 
 
@@ -516,7 +538,39 @@ def _eval_display_name_impersonation(ctx, p):
              "sender_domain": domain_of(ctx["sender_email"])})
 
 
+def _eval_comm_anomaly(ctx, p):
+    comm = ctx.get("comm")
+    if not comm or comm.get("learning"):
+        return None
+    if p["direction"] != "any" and ctx["direction"] != p["direction"]:
+        return None
+    if p["require_attachment"] and not ctx["has_attachments"]:
+        return None
+    pairs = comm.get("pairs") or []
+    if p["external_only"]:
+        pairs = [x for x in pairs if not (_is_internal(x["address"], ctx["internal_domains"])
+                                          and _is_internal(x["counterpart"], ctx["internal_domains"]))]
+    exempt = p.get("exempt_recipients") or []
+    if exempt:
+        pairs = [x for x in pairs if not (_matches_any(x["counterpart"], exempt)
+                                          or _matches_any(x["address"], exempt))]
+    pairs = [x for x in pairs if x["score"] >= p["min_score"]]
+    if not pairs:
+        return None
+    top = max(pairs, key=lambda x: x["score"])
+    who = (f"{top['address']} and {top['counterpart']}")
+    if top["prior_messages"] == 0:
+        summary = f"First-ever email between {who} (anomaly score 100%)"
+    else:
+        summary = (f"Rare contact between {who}: anomaly score {top['score']}% "
+                   f"({top['prior_messages']} earlier message(s), last {(top['last_seen'] or '')[:10]})")
+    if len(pairs) > 1:
+        summary += f" — {len(pairs) - 1} other unusual recipient(s)"
+    return summary, {"score": top["score"], "pairs": pairs[:20]}
+
+
 _EVALUATORS = {
+    "comm_anomaly": _eval_comm_anomaly,
     "lookalike_recipient": _eval_lookalike_recipient,
     "personal_webmail": _eval_personal_webmail,
     "sensitive_data": _eval_sensitive_data,
@@ -551,6 +605,7 @@ def build_context(message: dict, direction: str, internal_domains: set[str],
         "has_attachments": bool(message.get("has_attachments") or attachments),
         "internal_domains": {d.lower() for d in internal_domains},
         "internal_names": internal_names or {},
+        "comm": message.get("comm"),   # comm_graph.summarize() + "learning", when available
     }
 
 
@@ -619,7 +674,17 @@ def _default_rule_specs(cfg=None) -> list[dict]:
          "params": {"extra_domains": legacy_personal, "require_attachment": True}},
         {"name": "Spreadsheets / archives sent outside the org", "rule_type": "attachment_external",
          "category": "dlp", "severity": "medium", "enabled": False, "params": {}},
+        COMM_ANOMALY_DEFAULT,
     ]
+
+
+COMM_ANOMALY_DEFAULT = {
+    "name": "First-time contact with an outside address", "rule_type": "comm_anomaly",
+    "category": "dlp", "severity": "low", "enabled": True,
+    "description": "Anomaly score 100%: an employee emails an outside address nobody in that "
+                   "conversation has exchanged mail with before.",
+    "params": {"min_score": 100, "direction": "outbound", "external_only": True},
+}
 
 
 def ensure_default_rules() -> int:
@@ -632,19 +697,30 @@ def ensure_default_rules() -> int:
     # Don't create the O365Config singleton as a side effect — on a fresh
     # install there's no config yet; an empty rules table is the signal.
     cfg = O365Config.query.first()
-    if cfg is not None and cfg.rules_seeded:
+    if cfg is not None and cfg.rules_seeded and cfg.comm_rule_seeded:
         return 0
     created = 0
+    now = datetime.now(timezone.utc)
+
+    def _add(spec):
+        params = coerce_params(spec["rule_type"], {**default_params(spec["rule_type"]), **spec["params"]})
+        db.session.add(EmailDetectionRule(
+            name=spec["name"], description=spec.get("description"), rule_type=spec["rule_type"],
+            category=spec["category"], severity=spec["severity"], enabled=spec["enabled"],
+            params=json.dumps(params), created_at=now, updated_at=now))
+
     if EmailDetectionRule.query.count() == 0:
-        now = datetime.now(timezone.utc)
-        for spec in _default_rule_specs(cfg):
-            params = coerce_params(spec["rule_type"], {**default_params(spec["rule_type"]), **spec["params"]})
-            db.session.add(EmailDetectionRule(
-                name=spec["name"], description=spec.get("description"), rule_type=spec["rule_type"],
-                category=spec["category"], severity=spec["severity"], enabled=spec["enabled"],
-                params=json.dumps(params), created_at=now, updated_at=now))
-            created += 1
+        if cfg is None or not cfg.rules_seeded:
+            for spec in _default_rule_specs(cfg):
+                _add(spec)
+                created += 1
+    elif cfg is not None and not cfg.comm_rule_seeded \
+            and not EmailDetectionRule.query.filter_by(rule_type="comm_anomaly").count():
+        # Installs seeded before the anomaly model existed get it once.
+        _add(COMM_ANOMALY_DEFAULT)
+        created += 1
     if cfg is not None:
         cfg.rules_seeded = True
+        cfg.comm_rule_seeded = True
     db.session.commit()
     return created

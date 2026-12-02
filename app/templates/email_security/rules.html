@@ -69,7 +69,7 @@
         <td class="text-end" style="white-space:nowrap">
           {% if current_user.is_admin %}
           <a href="{{ url_for('email_security.rule_edit', rule_id=r.id) }}" class="btn btn-sm btn-outline-secondary py-0 px-2">Edit</a>
-          <form method="POST" action="{{ url_for('email_security.rule_delete', rule_id=r.id) }}" class="d-inline">
+          <form method="POST" action="{{ url_for('email_security.rule_delete', rule_id=r.id) }}" style="display:inline">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" onclick="armDelete(this)">Delete</button>
           </form>
@@ -152,6 +152,33 @@
         {% if current_user.is_admin %}<button type="submit" class="btn btn-sm btn-primary">Save</button>{% endif %}
       </form>
     </div>
+
+    <div class="form-card mt-4">
+      <div class="font-semibold mb-1"><i class="bi bi-diagram-3 me-2 text-primary"></i>Anomaly scoring</div>
+      <p class="text-muted small mb-3">
+        Every message gets a communication anomaly score from how often its sender and recipients have emailed
+        before: <strong>100%</strong> = first contact, <strong>0%</strong> = regular contacts.
+        <a href="{{ url_for('email_security.communication') }}">See the communication history →</a>
+      </p>
+      <form method="POST" action="{{ url_for('email_security.rules_settings') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label class="form-label small">Regular contact at (messages)</label>
+        <input type="number" name="comm_regular_count" min="1" max="1000" class="form-control mb-1"
+               value="{{ cfg.comm_regular_count or 10 }}" {% if not current_user.is_admin %}disabled{% endif %}>
+        <div class="form-text text-muted mb-3">This many recent messages between two addresses brings their score to 0%.</div>
+        <label class="form-label small">History half-life (days)</label>
+        <input type="number" name="comm_half_life_days" min="1" max="365" class="form-control mb-1"
+               value="{{ cfg.comm_half_life_days or 30 }}" {% if not current_user.is_admin %}disabled{% endif %}>
+        <div class="form-text text-muted mb-3">Older contact counts for less; after this many days a message counts half.</div>
+        <label class="form-label small">Learning period (days)</label>
+        <input type="number" name="comm_learning_days" min="0" max="90" class="form-control mb-1"
+               value="{{ cfg.comm_learning_days if cfg.comm_learning_days is not none else 14 }}"
+               {% if not current_user.is_admin %}disabled{% endif %}>
+        <div class="form-text text-muted mb-3">After connecting, scores are recorded but the anomaly model doesn't alert
+          until it has seen this much mail.</div>
+        {% if current_user.is_admin %}<button type="submit" class="btn btn-sm btn-primary">Save</button>{% endif %}
+      </form>
+    </div>
   </div>
 </div>
 
@@ -182,8 +209,16 @@ async function runRuleTest() {
       body: JSON.stringify({from: v('t-from'), from_name: v('t-from-name'), to: v('t-to'), subject: v('t-subject'),
                             body: v('t-body'), attachments: v('t-attachments'), direction: v('t-direction')}),
     }).then(r => r.json());
-    const ctx = `<div class="text-muted mb-2" style="font-size:0.75rem">Treated as <strong>${escHtml(d.direction)}</strong>. `
+    let ctx = `<div class="text-muted mb-2" style="font-size:0.75rem">Treated as <strong>${escHtml(d.direction)}</strong>. `
               + `Your domains: ${escHtml(d.internal_domains.join(', ') || '(none yet)')}</div>`;
+    if (d.anomaly && d.anomaly.score !== null) {
+      const top = d.anomaly.pairs[0];
+      ctx += `<div class="small mb-2"><strong>Communication anomaly: ${d.anomaly.score}%</strong>`
+           + (top ? ` <span class="text-muted">(${escHtml(top.address)} ↔ ${escHtml(top.counterpart)}: `
+                    + (top.prior_messages ? `${top.prior_messages} earlier message(s)` : 'never emailed before') + ')</span>' : '')
+           + (d.anomaly.learning ? '<div class="text-muted" style="font-size:0.75rem">Still in the learning period, so the anomaly model won\'t alert on real mail yet.</div>' : '')
+           + '</div>';
+    }
     if (!d.hits.length) {
       out.innerHTML = ctx + '<div class="small"><i class="bi bi-check-circle text-success me-1"></i>No enabled model matched this message.</div>';
       return;

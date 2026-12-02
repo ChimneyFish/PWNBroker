@@ -1,0 +1,16 @@
+{# Communication anomaly score: 100 = first contact, 0 = regular contacts. #}
+{% macro anomaly_color(score) -%}
+{%- if score >= 90 %}var(--critical){% elif score >= 60 %}var(--high){% elif score >= 30 %}var(--info){% else %}var(--color-success){% endif -%}
+{%- endmacro %}
+
+{% macro anomaly_bar(score, width=56) -%}
+{% if score is none %}<span class="text-muted small">—</span>{% else %}
+<span class="small" style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap"
+      title="Communication anomaly: 100% = first contact, 0% = regular contacts">
+  <span style="display:inline-block;width:{{ width }}px;height:6px;border-radius:3px;background:var(--border-color);overflow:hidden">
+    <span style="display:block;height:100%;width:{{ score }}%;background:{{ anomaly_color(score) }}"></span>
+  </span>
+  <span class="font-mono">{{ score }}%</span>
+</span>
+{% endif %}
+{%- endmacro %}

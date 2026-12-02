@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "email_security/_anomaly.html" import anomaly_bar %}
 {% block title %}Email Alerts — PwnBroker{% endblock %}
 {% block page_title %}Email Security Alerts{% endblock %}
 
@@ -36,7 +37,7 @@
 <div class="data-table">
   <table class="table table-dark table-hover mb-0">
     <thead>
-      <tr><th>Flags</th><th>Sender</th><th>Recipients</th><th>Subject</th><th>Direction</th><th>Severity</th><th>Received</th><th>Status</th></tr>
+      <tr><th>Flags</th><th>Sender</th><th>Recipients</th><th>Subject</th><th>Direction</th><th>Severity</th><th>Anomaly</th><th>Received</th><th>Status</th></tr>
     </thead>
     <tbody>
       {% for r in results %}
@@ -53,6 +54,7 @@
         </td>
         <td class="small text-muted">{{ r.direction }}</td>
         <td><span class="badge-severity sev-{{ r.severity }}">{{ r.severity }}</span></td>
+        <td>{{ anomaly_bar(r.anomaly_score, 40) }}</td>
         <td class="small text-muted">{{ r.received_at | localdt('%Y-%m-%d %H:%M') if r.received_at else '—' }}</td>
         <td class="small text-muted">{{ r.status | upper }}</td>
       </tr>

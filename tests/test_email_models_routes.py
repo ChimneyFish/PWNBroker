@@ -57,6 +57,13 @@ def test_tester_flags_the_lookalike_example(app, admin_client):
 
 
 def test_tester_clean_message_has_no_hits(app, admin_client):
+    with app.app_context():  # regular correspondents, so the anomaly model stays quiet too
+        from datetime import datetime, timezone
+        from app.extensions import db
+        from app.email_security import comm_graph
+        for _ in range(10):
+            comm_graph.record([("jsmith@acme.com", "maria@vendor.com")], datetime.now(timezone.utc))
+        db.session.commit()
     r = admin_client.post("/email-security/models/test", json={
         "from": "jsmith@acme.com", "to": "maria@vendor.com", "subject": "Invoice question", "body": "Thanks!"})
     assert r.get_json()["hits"] == []

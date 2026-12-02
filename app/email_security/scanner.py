@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from ..extensions import db
-from . import graph_client, analyzer, rules as rules_mod
+from . import graph_client, analyzer, comm_graph, rules as rules_mod
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +146,12 @@ def poll_mail() -> int:
 
     now = datetime.now(timezone.utc)
     since = now - timedelta(days=cfg.initial_lookback_days or 7)
+    if cfg.comm_baseline_started_at is None:
+        cfg.comm_baseline_started_at = now
+    learning = comm_graph.in_learning_period(cfg, now)
+    # Senders whose own Sent Items we read — their mail is counted there, not
+    # again from each recipient's Inbox.
+    monitored_upns = {(m.upn or "").lower() for m in mailboxes}
     flagged = 0
     notify_queue = []
     rule_by_id = {r.id: r for r in rules}
@@ -173,8 +179,20 @@ def poll_mail() -> int:
                     continue
                 if EmailScanResult.query.filter_by(mailbox_id=mb.id, message_id=msg["id"]).first():
                     continue
+                if comm_graph.already_counted(mb.user_id, msg["id"]):
+                    continue  # re-delivered by the delta feed after a read/flag change
                 if want_attachment_names and msg["has_attachments"] and direction == "outbound":
                     msg["attachments"] = graph_client.list_attachments(token, mb.user_id, msg["id"])
+
+                # Communication anomaly: score against history *before* this
+                # message is counted, so a first contact scores 100.
+                sent_at = _parse_iso(msg["received_at"])
+                pairs = comm_graph.message_pairs(msg["sender_email"], msg["recipients"], direction, mb.upn)
+                scored = comm_graph.score_pairs(pairs, sent_at, cfg)
+                msg["comm"] = {**comm_graph.summarize(scored), "learning": learning}
+                count_inbound = (msg["sender_email"] or "").lower() not in monitored_upns
+                comm_graph.record(pairs if direction == "outbound" or count_inbound else [],
+                                  sent_at, cfg, mb.user_id, msg["id"])
 
                 ctx = rules_mod.build_context(msg, direction, internal_domains, internal_names)
                 hits = rules_mod.evaluate_rules(rules, ctx)
@@ -204,6 +222,8 @@ def poll_mail() -> int:
                     rule_hits=json.dumps(hits) if hits else None,
                     rule_ids=("," + ",".join(str(h["rule_id"]) for h in hits) + ",") if hits else None,
                     severity=classification["severity"],
+                    anomaly_score=msg["comm"]["score"] if scored else None,
+                    anomaly_detail=json.dumps(scored[:20]) if scored else None,
                 )
                 db.session.add(row)
                 flagged += 1
@@ -221,6 +241,10 @@ def poll_mail() -> int:
 
         mb.last_synced_at = now
 
+    try:
+        comm_graph.prune()
+    except Exception:
+        log.exception("Pruning email communication history failed")
     cfg.status = "ok"
     cfg.last_error = None
     cfg.last_mail_poll_at = now

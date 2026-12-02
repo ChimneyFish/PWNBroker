@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "email_security/_anomaly.html" import anomaly_bar %}
 {% block title %}Email Alert — PwnBroker{% endblock %}
 {% block page_title %}Email Alert Detail{% endblock %}
 
@@ -76,6 +77,35 @@
     </div>
   </div>
   {% endfor %}
+</div>
+{% endif %}
+
+{% if r.anomaly_score is not none %}
+<div class="form-card mb-4">
+  <div class="flex items-center justify-between mb-2">
+    <div class="font-semibold"><i class="bi bi-diagram-3 me-2 text-primary"></i>Communication Anomaly</div>
+    {{ anomaly_bar(r.anomaly_score, 90) }}
+  </div>
+  <p class="text-muted small mb-2">How unusual it was for these addresses to be emailing each other when the message
+    was scanned: 100% = first contact, 0% = they email regularly.</p>
+  {% if r.anomaly_detail %}
+  <div class="data-table">
+    <table class="table table-dark mb-0">
+      <thead><tr><th>Between</th><th>Anomaly</th><th>Earlier messages</th><th>First seen</th><th>Last seen</th></tr></thead>
+      <tbody>
+      {% for p in r.anomaly_detail | fromjson %}
+        <tr>
+          <td class="small font-monospace">{{ p.address }} ↔ {{ p.counterpart }}</td>
+          <td>{{ anomaly_bar(p.score, 40) }}</td>
+          <td class="small">{{ p.prior_messages }}</td>
+          <td class="small text-muted">{{ (p.first_seen or '—')[:10] }}</td>
+          <td class="small text-muted">{{ (p.last_seen or '—')[:10] }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 

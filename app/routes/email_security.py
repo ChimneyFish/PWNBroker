@@ -418,12 +418,16 @@ def rule_delete(rule_id):
 def rules_settings():
     cfg = _get_cfg()
     cfg.alert_email_to = ", ".join(rules_mod.parse_list(request.form.get("alert_email_to", ""))) or None
-    try:
-        cfg.initial_lookback_days = max(0, min(90, int(request.form.get("initial_lookback_days", 7))))
-    except ValueError:
-        pass
+    for field, lo, hi in (("initial_lookback_days", 0, 90), ("comm_half_life_days", 1, 365),
+                          ("comm_regular_count", 1, 1000), ("comm_learning_days", 0, 90)):
+        if field not in request.form:
+            continue
+        try:
+            setattr(cfg, field, max(lo, min(hi, int(request.form.get(field)))))
+        except (TypeError, ValueError):
+            pass
     db.session.commit()
-    flash("Alerting settings saved.", "success")
+    flash("Settings saved.", "success")
     return redirect(url_for("email_security.rules_list"))
 
 
@@ -450,6 +454,11 @@ def rules_test():
     msg = {"sender_email": sender, "sender_name": body.get("from_name", ""), "recipients": recipients,
            "subject": body.get("subject", ""), "body_text": body.get("body", ""),
            "attachments": attachments, "has_attachments": bool(attachments)}
+    from ..email_security import comm_graph
+    cfg = O365Config.query.first()
+    scored = comm_graph.score_pairs(comm_graph.message_pairs(sender, recipients, direction), cfg=cfg)
+    # The tester ignores the learning period so you can see what would fire.
+    msg["comm"] = {**comm_graph.summarize(scored), "learning": False}
     ctx = rules_mod.build_context(msg, direction, internal_domains, internal_names)
 
     q = EmailDetectionRule.query
@@ -460,5 +469,52 @@ def rules_test():
     else:
         hits = rules_mod.evaluate_rules(q.all(), ctx)
     return jsonify({"direction": direction, "internal_domains": sorted(internal_domains),
+                    "anomaly": {"score": msg["comm"]["score"] if scored else None, "pairs": scored[:10],
+                                "learning": comm_graph.in_learning_period(cfg)},
                     "hits": [{k: h[k] for k in ("rule_id", "rule_name", "category", "severity", "summary")}
                              for h in hits]})
+
+
+# ── Communication anomaly ─────────────────────────────────────────────────────
+
+@email_security_bp.route("/communication")
+@login_required
+def communication():
+    """Who emails whom, and how unusual each relationship currently is."""
+    from sqlalchemy import or_
+    from ..models import EmailCommPair
+    from ..email_security import comm_graph
+
+    cfg = _get_cfg()
+    q_text = (request.args.get("q") or "").strip().lower()
+    sort = request.args.get("sort", "recent")
+    q = EmailCommPair.query
+    if q_text:
+        like = f"%{q_text}%"
+        q = q.filter(or_(EmailCommPair.addr_a.like(like), EmailCommPair.addr_b.like(like)))
+    order = {"recent": EmailCommPair.last_seen.desc(), "new": EmailCommPair.first_seen.desc(),
+             "volume": EmailCommPair.total_count.desc()}.get(sort, EmailCommPair.last_seen.desc())
+    rows = q.order_by(order).limit(300).all()
+
+    s = comm_graph.settings(cfg)
+    now = comm_graph._now()
+    pairs = []
+    for r in rows:
+        w = comm_graph.decayed_weight(r.weight, r.last_seen, now, s["half_life_days"])
+        pairs.append({"row": r, "score": comm_graph.score_from_weight(w, s["regular_count"]),
+                      "recent_weight": w})
+    if sort == "anomalous":
+        pairs.sort(key=lambda p: -p["score"])  # stable: ties stay most-recent first
+
+    # Lookup box: score a specific pair right now
+    check = None
+    a, b = (request.args.get("a") or "").strip(), (request.args.get("b") or "").strip()
+    if a and b:
+        check = (comm_graph.score_pairs([(a, b)], cfg=cfg) or [None])[0]
+
+    return render_template("email_security/communication.html", cfg=cfg, pairs=pairs, q=q_text, sort=sort,
+                           settings=s, total=EmailCommPair.query.count(), check=check, a=a, b=b,
+                           learning=comm_graph.in_learning_period(cfg),
+                           learning_ends=comm_graph.learning_ends_at(cfg),
+                           curve=[(n, comm_graph.score_from_weight(n, s["regular_count"]))
+                                  for n in sorted({0, 1, 2, 3, 5, s["regular_count"]})])
