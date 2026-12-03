@@ -15,6 +15,39 @@ _MESSAGE_SELECT = ("id,subject,from,sender,toRecipients,ccRecipients,bccRecipien
                    "receivedDateTime,sentDateTime,bodyPreview,body,hasAttachments,webLink")
 
 
+# Entra sign-in errors PWNBroker can see on the client-credentials call, and
+# what the admin should actually do about each.
+_AUTH_HINTS = {
+    "AADSTS7000215": "PWNBroker's stored client secret isn't valid for this app. Click Reconnect to issue a "
+                     "new one. Usual causes: the secret was deleted or replaced in Entra ID, the Secret ID was "
+                     "pasted instead of the secret Value, or a secret created in the last few minutes hasn't "
+                     "taken effect yet.",
+    "AADSTS7000222": "The client secret has expired. Click Reconnect to issue a new one.",
+    "AADSTS700016": "The connector app no longer exists in this tenant (it may have been deleted). Click "
+                    "Reconnect to create it again.",
+    "AADSTS90002": "The tenant ID is wrong or the tenant no longer exists.",
+    "AADSTS7000112": "The connector app is disabled in Entra ID (Enterprise applications → Properties → "
+                     "Enabled for users to sign in).",
+    "AADSTS53003": "A Conditional Access policy blocked the connector app's sign-in. Exclude the PWNBroker "
+                   "Email Security service principal from that policy.",
+}
+
+
+def explain_auth_error(detail: str) -> str:
+    """Prefix a raw Entra error with a plain-language fix when we know one."""
+    for code, hint in _AUTH_HINTS.items():
+        if code in (detail or ""):
+            return f"{hint} (Microsoft: {detail})"
+    return detail
+
+
+def looks_like_secret_id(value: str) -> bool:
+    """Entra shows a secret's ID (a GUID) next to its Value; the ID is not a
+    credential. Secret values are ~40 chars and never GUID-shaped."""
+    import re
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", (value or "").strip()))
+
+
 def get_app_token(tenant_id, client_id, client_secret):
     """Returns (token, error) — exactly one is None."""
     try:
@@ -33,8 +66,8 @@ def get_app_token(tenant_id, client_id, client_secret):
                 detail = r.json().get("error_description")
             except Exception:
                 detail = None
-            detail = detail or r.text or f"HTTP {r.status_code}"
-            return None, detail[:300]
+            detail = (detail or r.text or f"HTTP {r.status_code}")[:300]
+            return None, explain_auth_error(detail)
         return r.json().get("access_token"), None
     except Exception as e:
         return None, str(e)

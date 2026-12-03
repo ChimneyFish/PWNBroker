@@ -199,3 +199,44 @@ def test_normalize_message_merges_to_cc_bcc():
     m = normalize_message(raw)
     assert m["recipients"] == ["b@x.com", "c@x.com", "d@gmail.com"]
     assert m["has_attachments"] is True
+
+
+# --- Plain-language Entra auth errors / secret-ID detection -----------------
+
+def test_invalid_secret_error_gets_reconnect_hint():
+    from unittest.mock import patch, MagicMock
+    from app.email_security import graph_client
+    resp = MagicMock(status_code=401)
+    resp.json.return_value = {"error": "invalid_client", "error_description":
+                              "AADSTS7000215: Invalid client secret provided."}
+    with patch.object(graph_client.requests, "post", return_value=resp):
+        token, err = graph_client.get_app_token("t", "c", "s")
+    assert token is None
+    assert err.startswith("PWNBroker's stored client secret isn't valid") and "Reconnect" in err
+    assert "AADSTS7000215" in err
+
+
+def test_unknown_errors_pass_through_unchanged():
+    from app.email_security.graph_client import explain_auth_error
+    assert explain_auth_error("AADSTS999999: something else") == "AADSTS999999: something else"
+
+
+def test_secret_id_detection():
+    from app.email_security.graph_client import looks_like_secret_id
+    assert looks_like_secret_id("0fa4dc41-2444-435c-8106-4a1b2c3d4e5f")
+    assert not looks_like_secret_id("abC8Q~xYz0123456789abcdefghijklmnopqrstuv")
+    assert not looks_like_secret_id("")
+
+
+def test_manual_form_refuses_secret_id(app, admin_client):
+    from app.extensions import db
+    from app.models import O365Config
+    r = admin_client.post("/settings/", data={"form": "o365", "tenant_id": "t", "client_id": "c",
+                                              "client_secret": "0fa4dc41-2444-435c-8106-4a1b2c3d4e5f"})
+    assert r.status_code == 302
+    with app.app_context():
+        cfg = O365Config.query.first()
+        assert cfg is None or not cfg.client_secret
+    d = admin_client.post("/settings/test-o365", json={"tenant_id": "t", "client_id": "c",
+                          "client_secret": "0fa4dc41-2444-435c-8106-4a1b2c3d4e5f"}).get_json()
+    assert "secret's ID" in d["error"]

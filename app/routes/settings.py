@@ -322,7 +322,13 @@ def index():
             o365_cfg.enabled = request.form.get("o365_enabled") == "on"
             o365_cfg.tenant_id = request.form.get("tenant_id", "").strip()
             o365_cfg.client_id = request.form.get("client_id", "").strip()
-            client_secret = request.form.get("client_secret", "")
+            client_secret = request.form.get("client_secret", "").strip()
+            from ..email_security.graph_client import looks_like_secret_id
+            if client_secret and looks_like_secret_id(client_secret):
+                flash("That looks like the client secret's ID, not its value. In Entra ID → App registrations "
+                      "→ Certificates & secrets, copy the Value column (shown only once, right after the secret "
+                      "is created). The secret was not changed.", "danger")
+                return redirect(url_for("settings.index") + "#o365")
             if client_secret:
                 o365_cfg.client_secret = client_secret
             # Tuning (allowlists, keywords, domains) now lives on each detection
@@ -612,6 +618,10 @@ def test_o365():
     tenant_id, client_id, client_secret = _val("tenant_id"), _val("client_id"), _val("client_secret")
     if not (tenant_id and client_id and client_secret):
         return {"error": "Tenant ID, Client ID, and Client Secret are all required."}
+    from ..email_security.graph_client import looks_like_secret_id
+    if looks_like_secret_id(client_secret):
+        return {"error": "That's the client secret's ID, not its value. Copy the Value column from "
+                         "Entra ID → App registrations → Certificates & secrets."}
 
     from ..email_security.graph_client import test_connection
     return test_connection(tenant_id, client_id, client_secret)
