@@ -193,6 +193,46 @@ def sync_now():
     return redirect(dest)
 
 
+_SETTABLE_STATUSES = ("open", "in_progress", "patched", "accepted_risk",
+                      "false_positive", "not_exploitable")
+
+
+def _app_tz():
+    from zoneinfo import ZoneInfo
+    from ..models import TimeConfig
+    cfg = TimeConfig.query.first()
+    try:
+        return ZoneInfo((cfg.timezone if cfg else None) or "UTC")
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def _local_day(dt, tz):
+    """The calendar date a stored (UTC) datetime shows as in the app timezone."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date()
+
+
+def _parse_due_date(raw, tz):
+    """"YYYY-MM-DD" → (local date, end of that day in tz as UTC) or None."""
+    import re
+    from datetime import time
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return None
+    try:
+        d = datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    try:
+        end = datetime.combine(d, time(23, 59, 59), tzinfo=tz).astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None   # e.g. 9999-12-31 in a timezone behind UTC
+    return d, end
+
+
 @vulns_bp.route("/tickets/<int:ticket_id>/update", methods=["POST"])
 @login_required
 @admin_required
@@ -200,14 +240,55 @@ def ticket_update(ticket_id):
     t          = VulnTicket.query.get_or_404(ticket_id)
     new_status = request.form.get("status", "").strip()
     notes      = request.form.get("notes",  "").strip()
-    assigned   = request.form.get("assigned_to", "").strip()
+    # Absent field = leave the assignee alone; "" = unassign.
+    assigned   = request.form.get("assigned_to")
+    if assigned is not None:
+        assigned = assigned.strip()
+    due_raw    = request.form.get("due_date", "").strip()
+    reset_due  = request.form.get("reset_due_date", "").strip() == "1"
 
     old_status = t.status
     entering_accepted_risk = new_status == "accepted_risk" and old_status != "accepted_risk"
     leaving_accepted_risk  = old_status == "accepted_risk" and new_status and new_status != "accepted_risk"
 
+    # Statuses a person can set. "unverified" is legacy (migrated to open at
+    # startup) and can't be set; re-sending a ticket's current status is a
+    # no-op whatever it is.
+    if new_status and new_status != old_status and new_status not in _SETTABLE_STATUSES:
+        return jsonify(ok=False, error="Invalid status."), 400
+
     if entering_accepted_risk and not notes:
         return jsonify(ok=False, error="A justification is required to accept this risk."), 400
+
+    # Validate everything before touching the ticket: a 400 saves nothing.
+    new_assignee = None
+    # isascii: "²".isdigit() is True but int("²") fails.
+    if assigned and not (assigned.isascii() and assigned.isdigit()):
+        return jsonify(ok=False, error="Unknown assignee."), 400
+    if assigned:
+        new_assignee = db.session.get(User, int(assigned))
+        if new_assignee is None:
+            return jsonify(ok=False, error="Unknown assignee."), 400
+
+    if reset_due and due_raw:
+        return jsonify(ok=False, error="Send either a due date or a reset to SLA, not both."), 400
+
+    tz = _app_tz()
+    # Compared as the page shows it: the stored UTC date in the app timezone.
+    old_due_day = _local_day(t.due_date, tz)
+    # Picking the date while assigning someone counts as a manual date, even
+    # if it's the prefilled current one.
+    assigning = new_assignee is not None and new_assignee.id != t.assigned_to
+    new_due = None          # UTC datetime to store as a manual date
+    if due_raw:
+        parsed = _parse_due_date(due_raw, tz)
+        if parsed is None:
+            return jsonify(ok=False, error="Due date must be a date (YYYY-MM-DD)."), 400
+        day, new_due = parsed
+        if day == old_due_day and not assigning:
+            new_due = None  # unchanged (even if already past): no-op
+        elif day < datetime.now(tz).date():
+            return jsonify(ok=False, error="Due date can't be in the past."), 400
 
     if new_status and new_status != t.status:
         t.status = new_status
@@ -221,7 +302,21 @@ def ticket_update(ticket_id):
         t.notes = f"[{ts} {current_user.username}] {notes}\n{existing}".strip()
     old_assignee = t.assigned_to
     if assigned is not None:
-        t.assigned_to = int(assigned) if assigned.isdigit() else None
+        t.assigned_to = new_assignee.id if new_assignee else None
+
+    old_due_source = t.due_date_source
+    due_changed = False
+    if reset_due:
+        t.reset_due_date_to_sla()
+        due_changed = (_local_day(t.due_date, tz) != old_due_day
+                       or old_due_source == "manual")
+    elif new_due is not None:
+        due_changed = (old_due_source != "manual"
+                       or _local_day(new_due, tz) != old_due_day)
+        t.due_date        = new_due
+        t.due_date_source = "manual"
+        t.due_date_set_by = current_user.id
+        t.due_date_set_at = datetime.now(timezone.utc)
 
     risk = None
     if entering_accepted_risk:
@@ -241,16 +336,32 @@ def ticket_update(ticket_id):
     if entering_accepted_risk:
         log_action("risk.accept_from_vuln", entity_type="risk_entry", entity_id=risk.id,
                    entity_name=risk.title, detail=f"Vuln ticket #{t.id}: {notes[:200]}")
+    new_due_day = _local_day(t.due_date, tz)
+    due_str = new_due_day.isoformat() if new_due_day else None
+    if due_changed:
+        log_action("vuln.due_date_change", entity_type="vuln_ticket", entity_id=t.id,
+                   entity_name=t.vuln_name or t.title,
+                   detail=f"{old_due_day.isoformat() if old_due_day else 'none'} → "
+                          f"{due_str or 'none'} ({'manual' if t.has_manual_due_date else 'SLA'})")
     if assigned is not None and t.assigned_to != old_assignee:
+        who = new_assignee.username if new_assignee else "unassigned"
         log_action("vuln.assign", entity_type="vuln_ticket", entity_id=t.id,
-                   entity_name=t.vuln_name or t.title)
+                   entity_name=t.vuln_name or t.title,
+                   detail=f"→ {who}, due {due_str or 'none'}")
 
     return jsonify({
-        "ok":            True,
-        "status":        t.status,
-        "sla_status":    t.sla_status,
-        "days_open":     t.days_open,
-        "risk_entry_id": risk.id if risk else (t.risk_entry.id if t.risk_entry else None),
+        "ok":              True,
+        "status":          t.status,
+        "sla_status":      t.sla_status,
+        "days_open":       t.days_open,
+        "days_overdue":    t.days_overdue,
+        "due_date":        due_str,
+        "due_date_source": t.due_date_source or "sla",
+        "due_date_set_by": t.due_date_setter.username if t.due_date_setter else None,
+        "due_date_set_at": (t.due_date_set_at.replace(tzinfo=t.due_date_set_at.tzinfo or timezone.utc)
+                            .astimezone(tz).strftime("%Y-%m-%d %H:%M")
+                            if t.due_date_set_at else None),
+        "risk_entry_id":   risk.id if risk else (t.risk_entry.id if t.risk_entry else None),
     })
 
 

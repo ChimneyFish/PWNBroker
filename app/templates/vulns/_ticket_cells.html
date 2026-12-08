@@ -1,0 +1,52 @@
+{# Shared ticket-row cells for vulns/tickets.html and vulns/device.html (spec 02b).
+   static/js/ticket_edit.js re-renders the same markup in place after a save,
+   so keep the two in step. #}
+
+{% macro sla_cell(t, short=False) -%}
+<td id="sla-{{ t.id }}">
+  {% set ss = t.sla_status %}
+  {% if ss == 'overdue' %}
+  <span class="badge bg-danger">{% if not short %}Breached {% endif %}+{{ t.days_overdue }}d</span>
+  {% elif ss == 'due_soon' %}
+  <span class="badge bg-warning text-dark">Due Soon</span>
+  {% elif ss == 'resolved' %}
+  <span class="badge bg-success">Met</span>
+  {% elif ss == 'on_track' or short %}
+  <span class="badge bg-secondary">{{ t.sla_days }}d{% if not short %} SLA{% endif %}</span>
+  {% else %}
+  <span class="text-muted">—</span>
+  {% endif %}
+</td>
+{%- endmacro %}
+
+{% macro due_cell(t) -%}
+<td class="small text-muted" id="due-{{ t.id }}">
+  {% if t.is_unproven %}—
+  {% elif t.status == 'patched' and t.patched_at %}
+    <span class="text-success">{{ t.patched_at | localdt('%Y-%m-%d') }}</span>
+  {% elif t.due_date %}
+    {% set ss = t.sla_status %}
+    <span class="due-date"{% if ss == 'overdue' %} style="color:#c62828;font-weight:600"{% elif ss == 'due_soon' %} style="color:#b45309;font-weight:600"{% endif %}>{{ t.due_date | localdt('%Y-%m-%d') }}</span>
+    {% if t.due_date_source == 'manual' %}
+    <div class="due-set-by" style="font-size:0.65rem;color:#64748b"
+         title="{% if t.due_date_set_at %}Set {{ t.due_date_set_at | localdt('%Y-%m-%d %H:%M') }}{% else %}Set manually{% endif %}">set by {{ t.due_date_setter.username if t.due_date_setter else 'unknown' }}</div>
+    {% endif %}
+  {% else %}—{% endif %}
+</td>
+{%- endmacro %}
+
+{# Edit button: all modal prefill values travel as escaped data-* attributes. #}
+{% macro edit_button(t, title='Edit ticket') -%}
+<button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ticket-edit-btn"
+        data-ticket-id="{{ t.id }}"
+        data-status="{{ t.status }}"
+        data-assignee="{{ t.assigned_to or '' }}"
+        data-due="{{ t.due_date | localdt('%Y-%m-%d') if t.due_date else '' }}"
+        data-due-source="{{ t.due_date_source or 'sla' }}"
+        data-sla-due="{{ t.sla_due_date | localdt('%Y-%m-%d') if t.sla_due_date else '' }}"
+        data-sla-days="{{ t.sla_days or '' }}"
+        data-due-fixed="{{ '1' if (t.is_unproven or (t.status == 'patched' and t.patched_at)) else '' }}"
+        title="{{ title }}" aria-label="{{ title }} #{{ t.id }}">
+  <i class="bi bi-pencil"></i>
+</button>
+{%- endmacro %}

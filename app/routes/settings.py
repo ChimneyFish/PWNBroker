@@ -841,6 +841,11 @@ def user_delete(user_id):
         synchronize_session=False)
     ComplianceControl.query.filter_by(assigned_by=u.id).update({"assigned_by": None},
                                                                synchronize_session=False)
+    from ..models import VulnTicket
+    VulnTicket.query.filter_by(due_date_set_by=u.id).update({"due_date_set_by": None},
+                                                           synchronize_session=False)
+    VulnTicket.query.filter_by(assigned_to=u.id).update({"assigned_to": None},
+                                                       synchronize_session=False)
     db.session.delete(u)
     db.session.commit()
     flash("User deleted.", "success")

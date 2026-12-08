@@ -38,7 +38,9 @@ def create_app(config_class=Config):
 
     @login_manager.user_loader
     def load_user(user_id):
-        return db.session.get(User, int(user_id))
+        # A user disabled mid-session loses their session on the next request.
+        user = db.session.get(User, int(user_id))
+        return user if user is not None and user.active is not False else None
 
     from .routes.auth import auth_bp
     from .routes.dashboard import dashboard_bp
@@ -409,6 +411,9 @@ def _migrate_columns(app):
             ("vuln_name", "VARCHAR(300)"),
             ("host_ip",   "VARCHAR(100)"),
             ("risk_justification", "TEXT"),
+            ("due_date_source", "VARCHAR(10)"),
+            ("due_date_set_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+            ("due_date_set_at", "DATETIME"),
         ],
         "risk_entries": [
             ("vuln_ticket_id", "INTEGER"),
@@ -516,7 +521,8 @@ def _migrate_unproven_tickets(app):
     for t in VulnTicket.query.filter(VulnTicket.status == "unverified").all():
         sla = _SLA_DAYS.get(t.severity, 90)
         t.status, t.sla_days = "open", sla
-        if t.opened_at:
+        # A due date a person picked survives (spec 02b).
+        if t.opened_at and t.due_date_source != "manual":
             t.due_date = t.opened_at + timedelta(days=sla)
         moved += 1
     if moved:
