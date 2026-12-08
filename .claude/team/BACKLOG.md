@@ -1,0 +1,31 @@
+# PWNBroker Feature Backlog
+
+Status flow: Proposed → Approved → In Dev → In QA → Done (or Rejected)
+
+## Proposed
+Batch 1: Bart, 2026-12-08. Ranked. Bugs in #1 verified by the lead.
+
+| # | Feature | Area | Effort | Depends on |
+|---|---|---|---|---|
+| 1 | Ticket sync on scan completion, plus auto-assess fixes. Fixes: `auto_assess.py:89` counts `status="closed"`, which never exists, so remediated is always 0; in_progress missing from open count; quick-scan auto-close (`assets.py:244`) closes tickets re-detected as Unverified; sync runs only on page GET | Hardening | S | — |
+| 2 | Control due dates and GRC review cadence (use the unused `next_review`; check policy `review_date` and risk `target_date`; daily owner digest email) | GRC | M | — |
+| 3 | Rescan-driven Fixed / Resurfaced ticket lifecycle (coverage-aware auto-close, reopen regressions) | Vuln | M | 1 |
+| 4 | Configurable KEV-aware SLA policy plus asset criticality (replaces hard-coded `_SLA_DAYS`, uses unused `kev_due_date`) | Vuln | M | — |
+| 5 | Time-boxed risk acceptance with expiry, reopen, renew | GRC | S–M | 2 (digest) |
+| 6 | Remediation metrics: MTTR, SLA adherence %, trends, executive PDF section | Vuln/GRC | M | 1, 3, 4 |
+
+Deferred idea: cross-framework control mapping (L effort, needs licensed mapping data).
+
+## Approved
+The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
+
+## In Dev
+- **#1 Ticket sync on scan completion**: spec `specs/01-ticket-sync.md`; Baloo (backend) + Frank (frontend) in parallel.
+
+## In QA
+
+## Done
+- **Bug-fix round 1** (2026-12-08). Built by Baloo, verified by Linda, suite 727 passed / 0 failed, uncommitted pending the user. Fixed: A auto-assess counts; B quick-scan treats re-detections as present; C patched tickets reopen on re-detection; D/E tests isolated from the real log and encryption key; F quick-scan only closes findings it can see (origin, port range, host up); F-1 multi-port; C-1 audit accuracy; user decision: in_progress tickets are closed by hand only (rescan adds verified/still-present/ruled-out notes); R-1 sync no longer closes in_progress tickets.
+  - Follow-ups: U-1 'Rescan verified' badge/filter on /vulns/tickets (Frank, awaiting the user); test coverage gaps from Linda's baseline.
+
+## Rejected
