@@ -21,8 +21,8 @@ The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#
 
 ## In Dev
 
-## In QA
-- **#2 Control due dates and GRC review cadence**: Linda PASS (2 QA rounds, 1029 passed). Committed on branch `feat/02-grc-due-dates`; awaiting the user's OK to merge into main.
+## Done (2026-12-08)
+- **#2 Control due dates and GRC review cadence**: Linda PASS (2 QA rounds). Merged into main with A1.
 
 ## Done
 - **#1 Ticket sync on scan completion** (2026-12-08). Spec 01. Baloo + Frank, verified by Linda through two QA rounds (L1–L7 and L3a fixed). Suite 854 passed. L6 (a pending-pass failure is reported to the runner) accepted as is.
