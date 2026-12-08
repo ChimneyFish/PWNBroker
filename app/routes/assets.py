@@ -222,14 +222,77 @@ def quick_scan(asset_id):
 def _launch_scan(scan_id, asset_ip, app):
     from ..scanner.engine import run_scan
     try:
+        # run_scan syncs this scan's findings into VulnTickets before it
+        # returns, so new findings are tickets before the close logic runs.
         run_scan(scan_id, app)
     except Exception as e:
         app.logger.error("Quick scan %s failed: %s", scan_id, e)
     _auto_close_resolved_vulns(scan_id, asset_ip, app)
 
 
+_PRESENT_RESULT_TYPES = ("vulnerability", "unverified", "not_exploitable")
+
+# Scans whose port findings (version-matched CVEs, NSE vuln-script verdicts on
+# an open port) a quick full scan re-tests: both run nmap -sV + NSE on the host.
+_NETWORK_ORIGIN_SCAN_TYPES = ("full", "port")
+
+
+def _port_set(spec):
+    """Ports named by an nmap port spec ("1-1024", "22,80,8000-8100"), or None
+    if it can't be parsed (None means nmap's default top-1000: unknown set)."""
+    from ..validators import is_valid_port_range
+    if not spec or not is_valid_port_range(spec):
+        return None
+    ports = set()
+    for part in spec.split(","):
+        lo, _, hi = part.strip().partition("-")
+        ports.update(range(int(lo), int(hi or lo) + 1))
+    return ports
+
+
+def _quick_scan_covers(t, scan, ports, host_up):
+    """True only if `scan` (a finished quick full/web scan of the ticket's
+    host) would have re-detected the ticket's finding, so its absence means
+    it's gone. Conservative: anything we can't place stays open.
+
+    Closable: port findings from a full/port scan, on a port inside this
+    scan's port range, when this scan actually saw the host up.
+    Never closed here: tickets of unknown origin (no scan_result / scan),
+    OSV/dependency, EOL (fingerprint or SSH), secrets, backdoor, BloodHound,
+    PEN, subdomain and web-check findings. Web checks are left alone because
+    a connection failure drops every header finding at once (and their
+    tickets carry the URL, not the IP, as host_ip)."""
+    if scan.scan_type != "full":
+        return False
+    r = t.scan_result
+    origin = r.scan if r is not None else None
+    if origin is None or origin.scan_type not in _NETWORK_ORIGIN_SCAN_TYPES:
+        return False
+    if not host_up or ports is None or r.port is None or r.port not in ports:
+        return False
+    # The same CVE/title may have been seen on other ports of this host in the
+    # origin scan (one ticket, linked to one of them). Absence is only proof
+    # if every one of those ports was inside this scan's range.
+    keys = [c for c in (r.cve_id, r.title) if c]
+    if not keys:
+        return False
+    seen_on = ScanResult.query.filter(
+        ScanResult.scan_id == r.scan_id,
+        ScanResult.host == r.host,
+        ScanResult.result_type.in_(_PRESENT_RESULT_TYPES),
+        db.or_(ScanResult.cve_id.in_(keys), ScanResult.title.in_(keys)),
+    ).all()
+    return all(o.port is not None and o.port in ports for o in seen_on)
+
+
+def _has_auto_note(t, text):
+    """True if a "[<timestamp> auto] <text>" line is already on the ticket."""
+    return any(line.endswith(f" auto] {text}") for line in (t.notes or "").splitlines())
+
+
 def _auto_close_resolved_vulns(scan_id, asset_ip, app):
-    """Close open VulnTickets for asset_ip that were not re-detected by scan_id."""
+    """Close "open" VulnTickets for asset_ip that scan_id covered but didn't
+    re-detect; annotate covered "in_progress" ones (never change their status)."""
     try:
         with app.app_context():
             from datetime import datetime, timezone as tz
@@ -241,35 +304,72 @@ def _auto_close_resolved_vulns(scan_id, asset_ip, app):
             if not scan or scan.status != "done" or scan.scan_type not in ("full", "web"):
                 return
 
-            new_vulns     = ScanResult.query.filter_by(scan_id=scan_id, result_type="vulnerability").all()
+            # Every result type that means "the finding is still on the host":
+            # proven or unproven vulnerabilities ("unverified" is the legacy
+            # type for the latter), and "not_exploitable" (the vulnerable
+            # version is still installed; a live check only ruled out the
+            # exploit). A ruled-out finding isn't "patched": the ticket sync
+            # (vulns._apply_newer_evidence) moves it to not_exploitable instead.
+            new_vulns     = ScanResult.query.filter(
+                ScanResult.scan_id == scan_id,
+                ScanResult.result_type.in_(_PRESENT_RESULT_TYPES),
+            ).all()
             found_cves    = {r.cve_id for r in new_vulns if r.cve_id}
             found_titles  = {r.title.strip().lower() for r in new_vulns if r.title}
 
+            # Port coverage and "host answered at all": a host that was down
+            # for this scan says nothing about what is still on it.
+            quick_ports = _port_set(scan.port_range)
+            host_up = ScanResult.query.filter_by(scan_id=scan_id, result_type="port",
+                                                 host=asset_ip).first() is not None
+
+            # Only "open" tickets are auto-closed. "in_progress" ones are closed
+            # by hand: the rescan just records whether it verified the fix.
             open_tickets = VulnTicket.query.filter(
                 VulnTicket.host_ip == asset_ip,
                 VulnTicket.status.in_(["open", "in_progress"]),
             ).all()
 
             now = datetime.now(tz.utc)
-            closed = 0
+            stamp = now.strftime('%Y-%m-%d %H:%M')
+            closed, verified = 0, []
+            noted = False
             for t in open_tickets:
+                if not _quick_scan_covers(t, scan, quick_ports, host_up):
+                    continue
                 still_present = (
                     (t.cve_id and t.cve_id in found_cves)
                     or (t.title and t.title.strip().lower() in found_titles)
                 )
-                if not still_present:
+                if t.status == "in_progress":
+                    text = (f"Still present in quick {scan.scan_type} scan #{scan_id}"
+                            if still_present else
+                            f"Verified: not detected in quick {scan.scan_type} scan #{scan_id}"
+                            " \u2014 ready to close")
+                    if _has_auto_note(t, text):
+                        continue   # this scan was already recorded on the ticket
+                    t.notes = f"[{stamp} auto] {text}\n{t.notes or ''}".strip()
+                    noted = True
+                    if not still_present:
+                        verified.append(t)
+                elif not still_present:
                     t.status     = "patched"
                     t.patched_at = now
-                    note = (f"[{now.strftime('%Y-%m-%d %H:%M')} auto] "
-                            f"Not detected in quick {scan.scan_type} scan #{scan_id}")
+                    note = f"[{stamp} auto] Not detected in quick {scan.scan_type} scan #{scan_id}"
                     t.notes = f"{note}\n{t.notes or ''}".strip()
                     closed += 1
 
-            if closed:
+            if closed or noted:
                 db.session.commit()
                 from ..audit import log_action
-                log_action("vuln.auto_close", entity_type="asset", entity_name=asset_ip,
-                           detail=f"Auto-closed {closed} vuln(s) not re-detected in quick {scan.scan_type} scan #{scan_id}")
+                if closed:
+                    log_action("vuln.auto_close", entity_type="asset", entity_name=asset_ip,
+                               detail=f"Auto-closed {closed} vuln(s) not re-detected in quick {scan.scan_type} scan #{scan_id}")
+                for t in verified:
+                    log_action("vuln.rescan_verified", entity_type="vuln_ticket", entity_id=t.id,
+                               entity_name=t.cve_id or t.title,
+                               detail=f"In-progress ticket not detected in quick {scan.scan_type} "
+                                      f"scan #{scan_id} on {asset_ip}; ready to close")
     except Exception as e:
         app.logger.error("Auto-close vulns failed for %s after scan %s: %s", asset_ip, scan_id, e)
 

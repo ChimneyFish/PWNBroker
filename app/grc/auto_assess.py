@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 # signal_fn receives db session and returns an integer count / bool.
 
 _AUTO_ASSESSOR_MARKER = "auto"   # stored in notes to identify auto-assessed rows
+_OPEN_STATUSES = ("open", "in_progress")
 
 
 def run_auto_assess(app=None):
@@ -81,12 +82,17 @@ def _is_manual(assessment):
 def _collect_signals(db, Asset, VulnTicket, IOCRecord, ScheduledScan, Policy, User):
     """Query the database and return a dict of named signals."""
     asset_count     = Asset.query.count()
-    open_vulns      = VulnTicket.query.filter_by(status="open").count()
-    critical_vulns  = (VulnTicket.query
-                       .filter(VulnTicket.status == "open",
-                               VulnTicket.severity.in_(["critical", "high"]))
+    # Ticket statuses (models.VulnTicket): "open" and "in_progress" are both
+    # still open, whatever their verification label (Exploitable / Confirmed /
+    # Unverified are all counted). Fixed tickets are "patched" (there is no
+    # "closed" status). Ruled-out tickets (false_positive, not_exploitable) and
+    # accepted_risk are neither open nor remediated.
+    open_q          = VulnTicket.query.filter(VulnTicket.status.in_(_OPEN_STATUSES))
+    open_vulns      = open_q.count()
+    critical_vulns  = (open_q
+                       .filter(VulnTicket.severity.in_(["critical", "high"]))
                        .count())
-    remediated_vulns = VulnTicket.query.filter_by(status="closed").count()
+    remediated_vulns = VulnTicket.query.filter_by(status="patched").count()
 
     ioc_count       = 0
     try:
@@ -157,7 +163,9 @@ def _build_mappings(s):
                        "Begin patching cycle.")
     elif s["open_vulns"] == 0 and s["remediated_vulns"] > 0:
         vuln_status = "compliant"
-        vuln_notes  = f"[auto] All known vulnerabilities remediated ({s['remediated_vulns']} closed)."
+        vuln_notes  = ("[auto] The 1 known vulnerability has been remediated."
+                       if s["remediated_vulns"] == 1 else
+                       f"[auto] All {s['remediated_vulns']} known vulnerabilities remediated.")
     else:
         vuln_status = "not_assessed"
         vuln_notes  = "[auto] No vulnerability data available. Run a CVE scan."

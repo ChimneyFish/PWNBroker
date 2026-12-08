@@ -1,0 +1,51 @@
+{#- Ticket-sync status + "Sync now" button (spec 01).
+    Included (with context) from vulns/index.html, tickets.html and device.html
+    inside {% block header_actions %}. Renders fine when the backend context
+    vars last_ticket_sync / last_ticket_sync_reason are missing or None. -#}
+{%- macro sync_reason_label(reason) -%}
+  {%- if reason is startswith("scan:") and reason[5:].isdigit() -%}
+    after scan #{{ reason[5:] }}
+  {%- elif reason == "scheduled" -%}
+    scheduled
+  {%- elif reason == "manual" -%}
+    manual
+  {%- elif reason == "startup" -%}
+    at startup
+  {%- else -%}
+    {{ reason }}
+  {%- endif -%}
+{%- endmacro -%}
+{%- set _last_sync = last_ticket_sync if last_ticket_sync is defined else None -%}
+{%- set _last_reason = last_ticket_sync_reason if last_ticket_sync_reason is defined else None -%}
+{%- set _read_only = license_status is defined and license_status and license_status.read_only -%}
+<div class="flex items-center gap-2" id="ticket-sync-status">
+  {#- Status text hidden below Tailwind lg (1024px): at md widths the sidebar leaves too
+      little room next to the page title and other header buttons. -#}
+  <span class="text-muted small hidden lg:inline">
+    {%- if _last_sync %}
+    <i class="bi bi-arrow-repeat me-1"></i>Tickets last synced
+    <span title="{{ _last_sync | localdt('%Y-%m-%d %H:%M:%S') }} {{ app_timezone() }}">{{ _last_sync | localdt }}</span>
+    {%- if _last_reason %} ({{ sync_reason_label(_last_reason) }}){% endif %}
+    {%- else %}
+    <i class="bi bi-arrow-repeat me-1"></i>Tickets not synced yet
+    {%- endif %}
+  </span>
+  {%- if _read_only %}
+  {#- .btn:disabled has pointer-events:none, so the tooltip lives on a wrapper. -#}
+  <span class="inline-block" title="License is read-only. Install a renewed license to sync tickets.">
+    <button type="button" class="btn btn-sm btn-outline-secondary" disabled
+            title="License is read-only. Install a renewed license to sync tickets.">
+      <i class="bi bi-arrow-repeat me-1"></i>Sync now
+    </button>
+  </span>
+  {%- else %}
+  <form method="post" action="{{ url_for('vulns.sync_now') }}" class="d-inline">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
+    <button type="submit" class="btn btn-sm btn-outline-secondary"
+            title="Create and update vulnerability tickets from the latest scan results now">
+      <i class="bi bi-arrow-repeat me-1"></i>Sync now
+    </button>
+  </form>
+  {%- endif %}
+</div>

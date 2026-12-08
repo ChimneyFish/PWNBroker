@@ -44,6 +44,11 @@ class Config:
         ),
     }
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+
+    # Rotating app.log directory and the Fernet key file for secrets at rest.
+    # Unset = the defaults, <repo>/data/logs and <repo>/data/encryption_key.txt.
+    LOG_DIR = os.environ.get("PWNBROKER_LOG_DIR") or None
+    ENCRYPTION_KEY_FILE = os.environ.get("PWNBROKER_ENCRYPTION_KEY_FILE") or None
     # `timeout` (busy-wait before "database is locked") is a sqlite3-only connect
     # arg — only set it when we're actually on sqlite, so a future DATABASE_URL
     # pointing at Postgres/MySQL doesn't choke on an unsupported kwarg.

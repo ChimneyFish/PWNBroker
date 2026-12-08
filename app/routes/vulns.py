@@ -1,7 +1,7 @@
-from datetime import datetime, timezone, timedelta
-from flask import Blueprint, render_template, redirect, url_for, request, jsonify
+from datetime import datetime, timezone
+from flask import Blueprint, render_template, redirect, url_for, request, jsonify, flash, current_app
 from flask_login import login_required, current_user
-from ..models import VulnTicket, ScanResult, Scan, Target, User, _SLA_DAYS, CVEEnrichment
+from ..models import VulnTicket, Target, User, CVEEnrichment
 from ..extensions import db
 from ..grc.risk_sync import sync_risk_entry
 from .decorators import admin_required
@@ -9,186 +9,59 @@ from .decorators import admin_required
 vulns_bp = Blueprint("vulns", __name__, url_prefix="/vulns")
 
 
-def _derive_vuln_name(r):
-    """Return a human-readable vulnerability name from a ScanResult."""
-    if r.package_name:
-        name = r.package_name
-        if r.package_version:
-            name += f" {r.package_version}"
-        return name
-    if r.description:
-        d = r.description.strip()
-        return d[:80] + ("..." if len(d) > 80 else "")
-    return r.title or ""
-
-
-def _proof_status(r):
-    """Ticket status a finding should have. Unproven version matches are
-    open tickets like any other (labelled Unverified in the UI); only ones an
-    active check ruled out become "not_exploitable"."""
-    if r.is_inferred and r.verification_status == "not_exploitable":
-        return "not_exploitable"
-    return "patched" if r.is_remediated else "open"
-
-
-def _note(t, text):
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    t.notes = f"[{ts} system] {text}\n{t.notes or ''}".strip()
-
-
-_PROOF_RANK = {"unconfirmed": 1, "installed": 2, "confirmed": 3}
-
-
-def _apply_newer_evidence(t, r, now):
-    """A later scan re-tested a vuln that already has a ticket. Proof moves
-    the ticket: confirmed → open, ruled out → not_exploitable. Tickets someone
-    is handling by hand (in progress, accepted risk, …) aren't touched except
-    to note a ruled-out result. Returns True if the ticket changed."""
-    if not r.is_inferred and r.verification_status != "confirmed":
-        return False
-    if r.verification_status not in ("confirmed", "installed", "not_exploitable"):
-        # Still unproven: no new evidence. Only a legacy "unverified" ticket
-        # moves — unverified findings are open tickets now.
-        if t.status != "unverified":
-            return False
-        sla = _SLA_DAYS.get(r.severity, 90)
-        t.status, t.scan_result_id = "open", r.id
-        t.sla_days, t.due_date = sla, (t.opened_at or now) + timedelta(days=sla)
-        return True
-    new = _proof_status(r)
-    why = ("a scan confirmed this is exploitable on the live service"
-           if r.verification_status == "confirmed" else
-           "the host's installed package is the vulnerable version with no vendor fix")
-    if new == "open" and t.status in ("unverified", "not_exploitable"):
-        sla = _SLA_DAYS.get(r.severity, 90)
-        t.status, t.scan_result_id = "open", r.id
-        t.opened_at, t.sla_days, t.due_date = now, sla, now + timedelta(days=sla)
-        t.patched_at = None
-        _note(t, f"Reopened: {why}.")
-        return True
-    if (new == "open" and t.status in ("open", "in_progress") and t.scan_result_id != r.id
-            and _PROOF_RANK.get(r.verification_status, 0)
-            > _PROOF_RANK.get(getattr(t.scan_result, "verification_status", None), 0)):
-        # Stronger proof for a ticket already being worked: point it at the
-        # finding that carries the proof, so its label (Exploitable/Confirmed) shows.
-        t.scan_result_id = r.id
-        _note(t, f"Verified: {why}.")
-        return True
-    if new == "not_exploitable" and t.status == "unverified":
-        t.status, t.scan_result_id = "not_exploitable", r.id
-        _note(t, "Ruled out: the check for this CVE ran and the vulnerable behaviour was not present.")
-        return True
-    if (new == "not_exploitable" and t.status in ("open", "in_progress")
-            and t.scan_result and t.scan_result.is_inferred):
-        t.status, t.scan_result_id = "not_exploitable", r.id
-        _note(t, "Closed: a rescan's check shows this is no longer exploitable "
-                 "(fixed, or the vulnerable feature was disabled).")
-        return True
-    return False
+# Ticket sync lives in app/vuln_sync.py. These names stay importable from
+# here (tests and older callers use them).
+from ..vuln_sync import (  # noqa: E402,F401
+    _derive_vuln_name, _proof_status, _note, _PROOF_RANK, _apply_newer_evidence,
+    _utc, _reopen_if_redetected, sync_tickets, last_sync,
+)
 
 
 def _auto_sync():
-    """Create VulnTickets for vulnerability ScanResults not yet tracked,
-    deduplicating by device+vuln. Version-only CVE matches get an open
-    ticket labelled Unverified, or a "not_exploitable" one if an active check
-    ruled them out; newer proof updates the existing ticket."""
-    now = datetime.now(timezone.utc)
+    """Legacy alias: run a ticket sync now (waits for one already running)."""
+    return sync_tickets("manual", wait=30)
 
-    by_key = {}   # (target, host, vuln-key) → ticket (dedup)
-    for t in VulnTicket.query.all():
-        by_key.setdefault((t.target_id, t.host_ip or "", t.cve_id or t.title or ""), t)
 
-    # One verdict per (device, vuln, scan): the same CVE can be reported on
-    # several ports of a host — proven on any port means exploitable; ruled
-    # out only if every port was ruled out. Oldest scan first, so the newest
-    # verdict is the one that sticks, and an older scan never overrides a
-    # newer one (otherwise two ports with different verdicts would flip the
-    # ticket back and forth on every page load).
-    results = (ScanResult.query
-               .filter(ScanResult.result_type.in_(("vulnerability", "unverified", "not_exploitable")))
-               .order_by(ScanResult.scan_id, ScanResult.id).all())
-    # Groups include results already linked to a ticket, so a scan's verdict
-    # is always judged across all of its ports.
-    groups = {}
-    for r in results:
-        scan = r.scan
-        if not scan or not scan.target_id:
-            continue
-        key = (scan.target_id, r.host or "", r.cve_id or r.title or "")
-        groups.setdefault((key, r.scan_id), []).append(r)
+def _sync_context():
+    """Template context every vulns page gets (see spec 01 contract)."""
+    at, reason = last_sync()
+    return {"last_ticket_sync": at, "last_ticket_sync_reason": reason}
 
-    def representative(rs):
-        for r in rs:
-            if r.verification_status == "confirmed" or not r.is_inferred:
-                return r
-        for r in rs:
-            if r.verification_status == "installed":
-                return r
-        if all(r.verification_status == "not_exploitable" for r in rs):
-            return rs[0]
-        return next((r for r in rs if r.verification_status == "unconfirmed"), rs[0])
 
-    changed = False
-    for (dedup_key, scan_id), rs in sorted(groups.items(), key=lambda kv: kv[0][1]):
-        r = representative(rs)
-        scan = r.scan
-        existing = by_key.get(dedup_key)
-        if existing is not None:
-            # same vuln on same device already has a ticket
-            linked = existing.scan_result
-            if linked is not None and linked.scan_id is not None and scan_id < linked.scan_id:
-                continue  # older evidence than what the ticket already reflects
-            if _apply_newer_evidence(existing, r, now):
-                changed = True
-            continue
-
-        status = _proof_status(r)
-        sla    = _SLA_DAYS.get(r.severity, 90)
-        opened = scan.completed_at or scan.created_at or now
-        if opened.tzinfo is None:
-            opened = opened.replace(tzinfo=timezone.utc)
-        t = VulnTicket(
-            scan_result_id = r.id,
-            target_id      = scan.target_id,
-            title          = r.title,
-            vuln_name      = _derive_vuln_name(r),
-            host_ip        = r.host or "",
-            severity       = r.severity,
-            cve_id         = r.cve_id,
-            cvss_score     = r.cvss_score,
-            description    = r.description,
-            remediation    = r.remediation,
-            scan_type      = "dependency" if scan.scan_type == "osv" else "host",
-            status         = status,
-            sla_days       = sla,
-            due_date       = opened + timedelta(days=sla),
-            opened_at      = opened,
-            patched_at     = now if status == "patched" else None,
-        )
-        db.session.add(t)
-        db.session.flush()   # so t.scan_result resolves for later groups
-        by_key[dedup_key] = t
-        changed = True
-
-    # Backfill host_ip / vuln_name for tickets created before these fields existed
-    for t in VulnTicket.query.filter(
-        db.or_(VulnTicket.host_ip.is_(None), VulnTicket.vuln_name.is_(None))
-    ).all():
-        if t.scan_result:
-            if t.host_ip is None:
-                t.host_ip = t.scan_result.host or ""
-            if t.vuln_name is None:
-                t.vuln_name = _derive_vuln_name(t.scan_result)
-            changed = True
-
-    if changed:
-        db.session.commit()
+def _safe_vulns_next(target):
+    """Same-site path under /vulns/ for the post-sync redirect, else None.
+    Accepts a relative path or an absolute URL on this host (Referer)."""
+    from urllib.parse import urlsplit, unquote
+    if not target or len(target) > 2048:
+        return None
+    if "\\" in target or any(ord(c) < 32 for c in target):
+        return None
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc:
+        if parts.scheme not in ("http", "https") or parts.netloc != request.host:
+            return None
+    path = parts.path or ""
+    if not (path == "/vulns" or path.startswith("/vulns/")):
+        return None
+    # No dot segments (literal or percent-encoded, even double-encoded):
+    # /vulns/../admin or /vulns/%2e%2e/settings would leave /vulns once the
+    # browser or server normalises the path.
+    decoded = path
+    for _ in range(4):
+        if "\\" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
+            return None
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    else:
+        return None   # still decoding after 3 rounds: not a real link
+    return path + (f"?{parts.query}" if parts.query else "")
 
 
 @vulns_bp.route("/")
 @login_required
 def index():
-    _auto_sync()
     tickets = VulnTicket.query.all()
 
     open_t   = [t for t in tickets if not t.is_resolved]
@@ -236,13 +109,13 @@ def index():
                            total_open=len(open_t),
                            total_critical=len(critical),
                            total_overdue=len(overdue),
-                           total_patched=len(patched))
+                           total_patched=len(patched),
+                           **_sync_context())
 
 
 @vulns_bp.route("/device/<int:target_id>")
 @login_required
 def device(target_id):
-    _auto_sync()
     target      = Target.query.get_or_404(target_id)
     host_filter = request.args.get("host", "").strip()
     q           = VulnTicket.query.filter_by(target_id=target_id)
@@ -252,13 +125,13 @@ def device(target_id):
     users   = User.query.order_by(User.username).all()
     return render_template("vulns/device.html",
                            target=target, tickets=tickets, users=users,
-                           host_filter=host_filter)
+                           host_filter=host_filter,
+                           **_sync_context())
 
 
 @vulns_bp.route("/tickets")
 @login_required
 def tickets():
-    _auto_sync()
     status_f = request.args.get("status", "open")
     sev_f    = request.args.get("severity", "")
 
@@ -290,7 +163,34 @@ def tickets():
                            status_filter=status_f,
                            sev_filter=sev_f,
                            users=users,
-                           enrichments=enrichments)
+                           enrichments=enrichments,
+                           **_sync_context())
+
+
+@vulns_bp.route("/sync", methods=["POST"])
+@login_required
+def sync_now():
+    """Run a ticket sync on demand (any logged-in user; CSRF via Flask-WTF)."""
+    from ..audit import log_action
+    dest = (_safe_vulns_next(request.form.get("next", "").strip())
+            or _safe_vulns_next(request.referrer or "")
+            or url_for("vulns.index"))
+    try:
+        res = sync_tickets("manual", wait=30)
+    except Exception as e:
+        current_app.logger.error("Manual ticket sync failed: %s", e)
+        flash("Ticket sync failed — see the application log.", "danger")
+        return redirect(dest)
+    if res["queued"]:
+        log_action("vuln.sync_manual", entity_type="vuln_ticket",
+                   detail="Sync already running; queued a follow-up pass")
+        flash("A sync is already running — your request was queued and will run when it finishes.", "info")
+        return redirect(dest)
+    log_action("vuln.sync_manual", entity_type="vuln_ticket",
+               detail=f"{res['created']} new, {res['updated']} updated, "
+                      f"{res['reopened']} reopened")
+    flash(f"Tickets synced: {res['created']} new, {res['updated']} updated", "success")
+    return redirect(dest)
 
 
 @vulns_bp.route("/tickets/<int:ticket_id>/update", methods=["POST"])
@@ -377,9 +277,15 @@ def _reverify_worker(app, ticket_ids):
             summary = verify_results([r for _, r in rows],
                                      creds_of=lambda r: creds_for(r.scan, r.host))
             now = datetime.now(timezone.utc)
-            for t, r in rows:
-                _apply_newer_evidence(t, r, now)
+            # Verdicts first (ends the write transaction), then the tickets
+            # under the sync lock; the commit expired them, so they reload
+            # fresh inside it and a concurrent pass can't overwrite the change.
             db.session.commit()
+            from ..vuln_sync import ticket_write_lock
+            with ticket_write_lock():
+                for t, r in rows:
+                    _apply_newer_evidence(t, r, now)
+                db.session.commit()
             _verify_state["summary"] = summary
         except Exception as e:  # pragma: no cover - surfaced on the page
             db.session.rollback()
@@ -395,7 +301,6 @@ def reverify():
     """Re-test every unverified finding (e.g. after nuclei templates update or
     the service changed) without running full scans."""
     import threading
-    from flask import current_app, flash
     if _verify_state["running"]:
         flash("Verification is already running.", "info")
         return redirect(url_for("vulns.index"))

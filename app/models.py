@@ -834,6 +834,16 @@ class VulnTicket(db.Model):
         return max(0, (now - due).days)
 
 
+class VulnSyncState(db.Model):
+    """Singleton (id=1): when VulnTickets were last synced from ScanResults
+    and what triggered it ("scan:<id>", "scheduled", "manual", "startup").
+    Written by app.vuln_sync.sync_tickets."""
+    __tablename__    = "vuln_sync_state"
+    id               = db.Column(db.Integer, primary_key=True)
+    last_sync_at     = db.Column(db.DateTime)
+    last_sync_reason = db.Column(db.String(64))
+
+
 # ── BloodHound CE (Active Directory attack-path analysis) ────────────────────
 
 class BloodHoundConfig(db.Model):

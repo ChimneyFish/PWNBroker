@@ -16,6 +16,9 @@ def create_app(config_class=Config):
     os.makedirs(_ev_dir, exist_ok=True)
     app.config.setdefault("EVIDENCE_UPLOAD_DIR", _ev_dir)
 
+    from . import crypto
+    crypto.configure(app.config.get("ENCRYPTION_KEY_FILE"))
+
     _configure_logging(app, _base)
 
     db.init_app(app)
@@ -244,17 +247,30 @@ def _configure_logging(app, base_dir):
     import logging
     from logging.handlers import RotatingFileHandler
 
-    log_dir = os.path.join(base_dir, "data", "logs")
+    log_dir = app.config.get("LOG_DIR") or os.path.join(base_dir, "data", "logs")
     os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.abspath(os.path.join(log_dir, "app.log"))
 
     level = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
-    handler = RotatingFileHandler(os.path.join(log_dir, "app.log"),
-                                  maxBytes=10 * 1024 * 1024, backupCount=5)
+    app.logger.setLevel(level)
+
+    # app.logger is the process-wide "app" logger, shared by every create_app()
+    # call: keep exactly one of our file handlers on it instead of stacking one
+    # per call (which logged every line N times).
+    for h in list(app.logger.handlers):
+        if getattr(h, "_pwnbroker_file_log", False):
+            if h.baseFilename == log_path:
+                h.setLevel(level)
+                return
+            app.logger.removeHandler(h)
+            h.close()
+
+    handler = RotatingFileHandler(log_path, maxBytes=10 * 1024 * 1024, backupCount=5)
+    handler._pwnbroker_file_log = True
     handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)s [%(name)s] %(message)s"))
     handler.setLevel(level)
     app.logger.addHandler(handler)
-    app.logger.setLevel(level)
 
 
 def _tune_sqlite(app):
@@ -638,6 +654,15 @@ def _recover_orphaned_scans(app):
 def _start_scheduler(app):
     from .scheduler.jobs import register_jobs
     from .extensions import scheduler as _sched
+    if app.config.get("TESTING"):
+        # Tests register the jobs (so they can be inspected) but never run
+        # them: a started scheduler would fire jobs mid-suite against
+        # whichever test app registered them. Drop the previous test app's
+        # pending jobs so they don't pile up (and keep old apps alive).
+        if not _sched.running:
+            _sched.remove_all_jobs()
+            register_jobs(app)
+        return
     if not _sched.running:
         register_jobs(app)
         _sched.start()

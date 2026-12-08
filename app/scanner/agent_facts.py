@@ -294,12 +294,15 @@ def facts_for_host(host):
 
 # ── re-verify a host's open findings when a new inventory arrives ────────────
 
-def reverify_host_findings(agent_db_id):
+def reverify_host_findings(agent_db_id, lock_timeout=300):
     """Run the credentialed checks for every open, still-unproven (or
-    agent-confirmed) finding on the agent's addresses. Returns a summary."""
+    agent-confirmed) finding on the agent's addresses. Returns a summary.
+    The verdicts are committed first; the tickets are then updated under the
+    ticket sync lock (raises vuln_sync.TicketLockTimeout if a sync pass holds
+    it longer than lock_timeout; the next pass picks the verdicts up)."""
     from ..extensions import db
     from ..models import EndpointAgent, ScanResult, VulnTicket
-    from ..routes.vulns import _apply_newer_evidence
+    from ..vuln_sync import _apply_newer_evidence, ticket_write_lock
     from .ssh_verify import verify_credentialed
     from .verify import UNCONFIRMED, NOT_EXPLOITABLE, INSTALLED
 
@@ -331,8 +334,14 @@ def reverify_host_findings(agent_db_id):
             # keep the earlier Confirmed verdict rather than downgrading it.
             r.verification_status, r.verification_evidence = prev[r.id]
         classify(r)
-        _apply_newer_evidence(t, r, now)
+    # Commit the verdicts (ends the write transaction, so we never wait for
+    # the lock while holding SQLite's), then update the tickets under the
+    # sync lock. The commit expired the tickets, so they reload fresh inside.
     db.session.commit()
+    with ticket_write_lock(lock_timeout):
+        for t, r in rows:
+            _apply_newer_evidence(t, r, now)
+        db.session.commit()
     summary["checked"] = len(rows)
     log.info("agent %s inventory: checked %d findings — %d confirmed, %d ruled out",
              agent.hostname, len(rows), summary[INSTALLED], summary[NOT_EXPLOITABLE])

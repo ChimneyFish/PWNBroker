@@ -291,7 +291,7 @@ class TestMatchConfidenceBadge:
         """vulns.device / vulns.tickets render VulnTicket rows, which don't
         carry match_confidence themselves — they pick it up through the
         VulnTicket.scan_result relationship back to the originating
-        ScanResult, auto-created by _auto_sync()."""
+        ScanResult, auto-created by the ticket sync (app.vuln_sync)."""
         from app.extensions import db
         from app.models import Target, Scan, ScanResult
 
@@ -318,6 +318,8 @@ class TestMatchConfidenceBadge:
             db.session.commit()
             target_id = target.id
 
+        # Spec 01: tickets are synced by scans/scheduler/"Sync now", not page loads.
+        assert admin_client.post("/vulns/sync").status_code == 302
         device_resp = admin_client.get(f"/vulns/device/{target_id}")
         device_body = device_resp.data.decode()
         assert device_resp.status_code == 200

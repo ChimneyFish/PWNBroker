@@ -542,7 +542,14 @@ def agent_inventory_verify(agent_db_id):
         flash("This agent hasn't sent an inventory yet.", "warning")
     else:
         from ..scanner.agent_facts import reverify_host_findings
-        s = reverify_host_findings(agent.id)
+        from ..vuln_sync import TicketLockTimeout
+        try:
+            s = reverify_host_findings(agent.id, lock_timeout=20)
+        except TicketLockTimeout:
+            db.session.rollback()
+            flash("Findings were checked, but a ticket sync is running; the tickets "
+                  "will update on the next sync.", "info")
+            return redirect(url_for("threat.agent_detail", agent_db_id=agent.id))
         if not s.get("checked"):
             flash("No open, unverified findings on this host's addresses.", "info")
         else:

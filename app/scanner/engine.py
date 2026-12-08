@@ -91,6 +91,10 @@ def _parse_nse_vuln_scripts(scripts: dict, host: str, port, protocol: str) -> li
 # the same DB locks and the same rate-limited endpoints.
 _MAX_CONCURRENT_SCANS = 4
 _scan_slots = threading.Semaphore(_MAX_CONCURRENT_SCANS)
+# How long a finished scan waits for a ticket sync already in progress before
+# queueing its own instead. Long on purpose: a quick scan's auto-close
+# (routes/assets._launch_scan) must run after this scan's tickets exist.
+_POST_SCAN_SYNC_WAIT = 600
 
 
 def _is_cidr(host: str) -> bool:
@@ -662,3 +666,16 @@ def run_scan(scan_id: int, app=None):
             db.session.commit()
         finally:
             _scan_slots.release()
+
+        # Turn this scan's findings into VulnTickets now, so scheduled jobs
+        # (correlation, auto-assess, reports) and the quick-scan auto-close in
+        # routes/assets._launch_scan (which runs after this returns) see them.
+        # Runs after the scan is committed as done and after CVE enrichment;
+        # a sync failure is logged and never marks the scan failed.
+        try:
+            if scan.status == "done":
+                from ..vuln_sync import sync_tickets
+                sync_tickets(f"scan:{scan_id}", wait=_POST_SCAN_SYNC_WAIT)
+        except Exception as e:
+            db.session.rollback()
+            _app.logger.error("Ticket sync after scan %s failed: %s", scan_id, e)

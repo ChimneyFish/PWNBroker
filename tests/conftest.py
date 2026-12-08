@@ -1,5 +1,15 @@
+import atexit
 import os
+import shutil
+import tempfile
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production")
+# Safety net for tests that subclass config.Config directly (test_auth,
+# test_csrf, ...): keep them off the real data/logs/app.log and
+# data/encryption_key.txt too. Must be set before config is imported.
+_SESSION_TMP = tempfile.mkdtemp(prefix="pwnb-tests-")
+atexit.register(shutil.rmtree, _SESSION_TMP, ignore_errors=True)
+os.environ["PWNBROKER_LOG_DIR"] = os.path.join(_SESSION_TMP, "logs")
+os.environ["PWNBROKER_ENCRYPTION_KEY_FILE"] = os.path.join(_SESSION_TMP, "encryption_key.txt")
 
 import pytest
 from config import Config
@@ -28,6 +38,10 @@ def app(tmp_path):
     lic_dir.mkdir()
     (lic_dir / "license.key").write_text(make_license(days=365))
     TestConfig.LICENSE_DIR = str(lic_dir)
+    # Never touch the real data/logs/app.log or data/encryption_key.txt:
+    # throwaway log dir and key file per test (create_app resets the cached key).
+    TestConfig.LOG_DIR = str(tmp_path / "logs")
+    TestConfig.ENCRYPTION_KEY_FILE = str(tmp_path / "encryption_key.txt")
     application = create_app(TestConfig)
     yield application
 

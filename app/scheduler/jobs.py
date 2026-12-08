@@ -78,6 +78,30 @@ def register_jobs(app):
         minutes=15,
         replace_existing=True,
     )
+    # VulnTicket sync catch-up — every 15 minutes, plus once ~1 minute after
+    # startup. Scans sync their own tickets on completion (scanner/engine.py);
+    # this picks up anything else (agent pushes, missed/failed post-scan
+    # syncs). Not license-gated: it only reconciles data already collected,
+    # as the page-load sync it replaces wasn't.
+    from datetime import timedelta
+    scheduler.add_job(
+        id="sync_vuln_tickets",
+        func=_run_vuln_ticket_sync,
+        args=[app, "scheduled"],
+        trigger="interval",
+        minutes=15,
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        id="sync_vuln_tickets_startup",
+        func=_run_vuln_ticket_sync,
+        args=[app, "startup"],
+        trigger="date",
+        run_date=datetime.now(timezone.utc) + timedelta(minutes=1),
+        replace_existing=True,
+    )
     # O365 email security — mailbox list refreshed daily (new hires/departures),
     # mail polled every 10 minutes via Graph delta queries.
     scheduler.add_job(
@@ -99,7 +123,6 @@ def register_jobs(app):
     # Local CVE mirror (NVD + CVE.org) — first run does the full download a
     # couple of minutes after startup, then incremental syncs.
     if str(app.config.get("CVE_MIRROR_SYNC", "1")).lower() not in ("0", "false", "no", "off"):
-        from datetime import timedelta
         scheduler.add_job(
             id="sync_cve_mirror",
             func=licensed_job(app, _run_cve_mirror_sync),
@@ -305,6 +328,16 @@ def _run_vuln_threat_correlation(app):
             run_correlation()
         except Exception as e:
             app.logger.error(f"Vuln/threat-intel correlation job failed: {e}")
+
+
+def _run_vuln_ticket_sync(app, reason="scheduled"):
+    with app.app_context():
+        try:
+            from ..vuln_sync import sync_tickets
+            sync_tickets(reason)
+        except Exception as e:
+            db.session.rollback()
+            app.logger.error(f"Vuln ticket sync job failed: {e}")
 
 
 def _run_o365_mailbox_sync(app):

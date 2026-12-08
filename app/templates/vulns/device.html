@@ -4,6 +4,7 @@
 {% block page_title %}{{ target.name }}{% endblock %}
 
 {% block header_actions %}
+{% include "vulns/_sync_status.html" %}
 <a href="{{ url_for('scans.index') }}" class="btn btn-sm btn-outline-secondary">
   <i class="bi bi-radar me-1"></i>Scans
 </a>

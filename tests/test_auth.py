@@ -52,7 +52,20 @@ def test_login_rate_limited_after_repeated_failures(tmp_path):
         RATELIMIT_ENABLED = True
         SESSION_COOKIE_SECURE = False
 
+    from license_helpers import TEST_PUBLIC_PEM, make_license
+    # Everything under tmp_path, like conftest's TestConfig: never the real
+    # data/cve_mirror.db or data/ license.
     _RateLimitedConfig.SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / 'ratelimit.db'}"
+    _RateLimitedConfig.SQLALCHEMY_BINDS = {"cvemirror": f"sqlite:///{tmp_path / 'cve_mirror.db'}"}
+    _RateLimitedConfig.CVE_MIRROR_SYNC = "0"
+    _RateLimitedConfig.CVE_MIRROR_WORK_DIR = str(tmp_path)
+    _RateLimitedConfig.LICENSE_PUBLIC_KEY = TEST_PUBLIC_PEM
+    lic_dir = tmp_path / "license"
+    lic_dir.mkdir()
+    (lic_dir / "license.key").write_text(make_license(days=365))
+    _RateLimitedConfig.LICENSE_DIR = str(lic_dir)
+    _RateLimitedConfig.LOG_DIR = str(tmp_path / "logs")
+    _RateLimitedConfig.ENCRYPTION_KEY_FILE = str(tmp_path / "encryption_key.txt")
     app = create_app(_RateLimitedConfig)
     client = app.test_client()
 

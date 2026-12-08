@@ -1,6 +1,7 @@
 import re
 from config import Config
 from app import create_app
+from license_helpers import TEST_PUBLIC_PEM, make_license
 
 
 class _CSRFEnabledConfig(Config):
@@ -8,10 +9,22 @@ class _CSRFEnabledConfig(Config):
     WTF_CSRF_ENABLED = True
     RATELIMIT_ENABLED = False
     SESSION_COOKIE_SECURE = False
+    LICENSE_PUBLIC_KEY = TEST_PUBLIC_PEM
 
 
 def _make_app(tmp_path, name):
+    # Everything under tmp_path, like conftest's TestConfig: never the real
+    # data/cve_mirror.db or data/ license.
     _CSRFEnabledConfig.SQLALCHEMY_DATABASE_URI = f"sqlite:///{tmp_path / name}"
+    _CSRFEnabledConfig.SQLALCHEMY_BINDS = {"cvemirror": f"sqlite:///{tmp_path / 'cve_mirror.db'}"}
+    _CSRFEnabledConfig.CVE_MIRROR_SYNC = "0"
+    _CSRFEnabledConfig.CVE_MIRROR_WORK_DIR = str(tmp_path)
+    lic_dir = tmp_path / "license"
+    lic_dir.mkdir(exist_ok=True)
+    (lic_dir / "license.key").write_text(make_license(days=365))
+    _CSRFEnabledConfig.LICENSE_DIR = str(lic_dir)
+    _CSRFEnabledConfig.LOG_DIR = str(tmp_path / "logs")
+    _CSRFEnabledConfig.ENCRYPTION_KEY_FILE = str(tmp_path / "encryption_key.txt")
     return create_app(_CSRFEnabledConfig)
 
 

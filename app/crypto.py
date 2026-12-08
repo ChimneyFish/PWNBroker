@@ -12,19 +12,35 @@ from cryptography.fernet import Fernet, InvalidToken
 
 _PREFIX = "enc:v1:"
 _fernet = None
+_fernet_path = None       # key file _fernet was loaded from
+_configured_path = None   # set by configure() from app config ENCRYPTION_KEY_FILE
 
 
-def _key_path():
+def _default_key_path():
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, "data", "encryption_key.txt")
 
 
+def configure(key_path=None):
+    """Point at a different key file (app config ENCRYPTION_KEY_FILE, used by
+    the tests). None keeps the default <repo>/data/encryption_key.txt, so
+    existing installs keep decrypting with their current key. Drops the
+    cached Fernet so the next call loads the configured key."""
+    global _configured_path, _fernet, _fernet_path
+    _configured_path = key_path or None
+    _fernet = _fernet_path = None
+
+
+def _key_path():
+    return _configured_path or _default_key_path()
+
+
 def _get_fernet():
-    global _fernet
-    if _fernet is not None:
+    global _fernet, _fernet_path
+    path = _key_path()
+    if _fernet is not None and _fernet_path == path:
         return _fernet
 
-    path = _key_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         key = open(path, "rb").read().strip()
@@ -35,7 +51,7 @@ def _get_fernet():
         with os.fdopen(fd, "wb") as f:
             f.write(key)
 
-    _fernet = Fernet(key)
+    _fernet, _fernet_path = Fernet(key), path
     return _fernet
 
 

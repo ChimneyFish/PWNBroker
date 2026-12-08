@@ -20,12 +20,13 @@ Deferred idea: cross-framework control mapping (L effort, needs licensed mapping
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
 ## In Dev
-- **#1 Ticket sync on scan completion**: spec `specs/01-ticket-sync.md`; Baloo (backend) + Frank (frontend) in parallel.
 
 ## In QA
 
 ## Done
+- **#1 Ticket sync on scan completion** (2026-12-08). Spec 01. Baloo + Frank, verified by Linda through two QA rounds (L1–L7 and L3a fixed). Suite 854 passed. L6 (a pending-pass failure is reported to the runner) accepted as is.
 - **Bug-fix round 1** (2026-12-08). Built by Baloo, verified by Linda, suite 727 passed / 0 failed, uncommitted pending the user. Fixed: A auto-assess counts; B quick-scan treats re-detections as present; C patched tickets reopen on re-detection; D/E tests isolated from the real log and encryption key; F quick-scan only closes findings it can see (origin, port range, host up); F-1 multi-port; C-1 audit accuracy; user decision: in_progress tickets are closed by hand only (rescan adds verified/still-present/ruled-out notes); R-1 sync no longer closes in_progress tickets.
-  - Follow-ups: U-1 'Rescan verified' badge/filter on /vulns/tickets (Frank, awaiting the user); test coverage gaps from Linda's baseline.
+  - Follow-ups: disabled-button tooltip on the 'Authorize in Microsoft' button (settings) has the same pointer-events issue Frank solved in the sync partial; pre-existing nav overlapping the header at 768px.
+  - Earlier follow-ups: U-1 'Rescan verified' badge/filter on /vulns/tickets (Frank, awaiting the user); test coverage gaps from Linda's baseline.
 
 ## Rejected
