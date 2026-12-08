@@ -96,6 +96,16 @@ class Config:
     CVEORG_DELTA_LOG_URL = os.environ.get(
         "CVEORG_DELTA_LOG_URL", "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/deltaLog.json")
 
+    # GRC review cadence (app/grc/review_status.py). A control with no review
+    # interval of its own is re-reviewed this many days after each assessment.
+    GRC_DEFAULT_REVIEW_DAYS = int(os.environ.get("GRC_DEFAULT_REVIEW_DAYS", "365"))
+    # Daily 07:00 (app timezone) email to control/policy/risk owners listing
+    # their overdue and due-soon items. Uses Settings -> Email (SMTP).
+    GRC_DIGEST_ENABLED = os.environ.get("GRC_DIGEST_ENABLED", "true").lower() not in ("0", "false", "no", "off")
+    # Optional external base URL (e.g. https://pwnbroker.example.com) so links
+    # in notification emails are absolute. Unset = site-relative paths.
+    APP_BASE_URL = os.environ.get("PWNBROKER_BASE_URL", "")
+
     # Scheduler
     SCHEDULER_API_ENABLED = False
     JOBS = []

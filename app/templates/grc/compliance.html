@@ -9,6 +9,55 @@
 {% endblock %}
 
 {% block content %}
+{% from "grc/_review_badge.html" import review_badge %}
+
+{% set review_f = review if review is defined else '' %}
+{% if review_f in ('overdue', 'due_soon') %}
+{% set review_label = {'overdue': 'Overdue', 'due_soon': 'Due soon'}[review_f] %}
+{% set rows = review_controls if review_controls is defined else [] %}
+<div class="form-card mb-6" id="review-controls">
+  <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+    <div class="font-semibold"><i class="bi bi-calendar-check me-2 text-primary"></i>Controls {{ review_label }}
+      <span class="text-muted small ms-1">({{ rows | length }} across all frameworks)</span></div>
+    <div class="flex gap-2 items-center">
+      {% for key, label in [('overdue', 'Overdue'), ('due_soon', 'Due soon')] %}
+      <a href="{{ url_for('grc.compliance', review=key) }}"
+         class="btn btn-sm {% if review_f == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
+      {% endfor %}
+      <a href="{{ url_for('grc.compliance') }}" class="btn btn-sm btn-outline-secondary" id="review-clear">
+        <i class="bi bi-x me-1"></i>Clear filter</a>
+    </div>
+  </div>
+  {% if rows %}
+  <div class="data-table">
+    <table class="table table-dark table-hover mb-0" style="font-size:0.85rem">
+      <thead><tr><th style="width:130px">Framework</th><th>Control</th>
+                 <th style="width:140px">Owner</th><th style="width:170px">Review</th></tr></thead>
+      <tbody>
+      {% for c in rows %}
+      <tr>
+        <td class="small text-muted">{{ c.framework.short_name or c.framework.name }}</td>
+        <td class="small">
+          <a href="{{ url_for('grc.framework_detail', framework_id=c.framework_id, review=review_f) }}#ctrl-row-{{ c.id }}"
+             class="font-monospace">{{ c.control_id }}</a>
+          <span class="ms-1">{{ c.title }}</span>
+        </td>
+        <td class="small {% if c.assigned_to == current_user.id %}font-semibold{% else %}text-muted{% endif %}">
+          {{ c.assignee.username if c.assignee else '—' }}</td>
+        <td class="small">{{ review_badge(c, empty='—') }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="text-center py-6 text-muted small" id="review-empty">
+    <i class="bi bi-check2-circle block mb-1 opacity-50" style="font-size:1.5rem"></i>
+    No controls are {{ 'overdue' if review_f == 'overdue' else 'due in the next 14 days' }}.
+  </div>
+  {% endif %}
+</div>
+{% endif %}
 
 {% if my_controls %}
 <div class="form-card mb-6">
@@ -19,7 +68,7 @@
   <div class="data-table">
     <table class="table table-dark table-hover mb-0" style="font-size:0.85rem">
       <thead><tr><th style="width:110px">Framework</th><th style="width:100px">Control</th><th>Title</th>
-                 <th style="width:140px">Status</th><th style="width:120px">Assigned</th></tr></thead>
+                 <th style="width:140px">Status</th><th style="width:120px">Assigned</th><th style="width:150px">Review</th></tr></thead>
       <tbody>
       {% for c in my_controls[:50] %}
       {% set st = c.assessment.status if c.assessment else 'not_assessed' %}
@@ -34,6 +83,7 @@
         </td>
         <td class="small text-muted">{{ c.assigned_at | localdt('%Y-%m-%d') if c.assigned_at else '—' }}
           {% if c.assigner %}<div style="font-size:0.65rem">by {{ c.assigner.username }}</div>{% endif %}</td>
+        <td class="small text-muted">{{ review_badge(c, empty='—') }}</td>
       </tr>
       {% endfor %}
       </tbody>
@@ -52,9 +102,13 @@
           <div class="font-semibold">{{ s.framework.name }}</div>
           <div class="text-muted small">v{{ s.framework.version }}</div>
         </div>
+        {% if s.total %}
         <span class="badge {% if s.pct >= 70 %}bg-success{% elif s.pct >= 40 %}bg-warning text-dark{% else %}bg-danger{% endif %} text-base">
           {{ s.pct }}%
         </span>
+        {% else %}
+        <span class="badge bg-secondary text-base" title="This framework has no controls">—</span>
+        {% endif %}
       </div>
       {% if s.framework.description %}
       <div class="text-muted small mb-4">{{ s.framework.description }}</div>
@@ -62,9 +116,9 @@
 
       <!-- Progress bar -->
       <div class="progress mb-2" style="height:8px;background:rgba(11,42,79,0.08)">
-        {% set c_pct  = (s.compliant / s.total * 100) | round | int %}
-        {% set p_pct  = (s.partial   / s.total * 100) | round | int %}
-        {% set nc_pct = (s.non_compliant / s.total * 100) | round | int %}
+        {% set c_pct  = ((s.compliant / s.total * 100) | round | int) if s.total else 0 %}
+        {% set p_pct  = ((s.partial   / s.total * 100) | round | int) if s.total else 0 %}
+        {% set nc_pct = ((s.non_compliant / s.total * 100) | round | int) if s.total else 0 %}
         <div class="progress-bar bg-success"   style="width:{{ c_pct }}%"  title="{{ s.compliant }} Compliant"></div>
         <div class="progress-bar bg-warning"   style="width:{{ p_pct }}%"  title="{{ s.partial }} Partial"></div>
         <div class="progress-bar bg-danger"    style="width:{{ nc_pct }}%" title="{{ s.non_compliant }} Non-compliant"></div>

@@ -13,6 +13,7 @@
 {% endblock %}
 
 {% block content %}
+{% from "grc/_review_badge.html" import review_badge %}
 
 {% set assessed    = all_controls | selectattr('assessment') | list %}
 {% set compliant   = assessed | selectattr('assessment.status','equalto','compliant') | list %}
@@ -45,19 +46,27 @@
   </div>
 </div>
 
-<!-- Owner filter -->
+<!-- Owner + review filters -->
 {% set user_names = {} %}{% for u in users %}{% set _ = user_names.update({u.id: u.username}) %}{% endfor %}
+{% set review_f = review if review is defined else request.args.get('review', '') %}
+{% if review_f not in ('overdue', 'due_soon') %}{% set review_f = '' %}{% endif %}
+{% set review_counts = {'overdue': 0, 'due_soon': 0} %}
+{% if review_state is defined %}
+  {% for c in all_controls %}{% set _rs = review_state(c) %}
+    {% if _rs and _rs.state in review_counts %}{% set _ = review_counts.update({_rs.state: review_counts[_rs.state] + 1}) %}{% endif %}
+  {% endfor %}
+{% endif %}
 <div class="form-card mb-4">
   <div class="flex flex-wrap gap-2 items-center">
     <span class="text-muted small font-semibold me-2">OWNER</span>
     {% for key, label in [('', 'All (' ~ all_controls|length ~ ')'),
                           ('me', 'Assigned to me (' ~ owner_counts.get(current_user.id, 0) ~ ')'),
                           ('none', 'Unassigned (' ~ owner_counts.get(None, 0) ~ ')')] %}
-    <a href="{{ url_for('grc.framework_detail', framework_id=fw.id, assignee=key or None) }}"
+    <a href="{{ url_for('grc.framework_detail', framework_id=fw.id, assignee=key or None, review=review_f or None) }}"
        class="btn btn-sm {% if assignee == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
     {% endfor %}
-    <select class="form-select form-select-sm" style="width:auto;max-width:220px"
-            onchange="location.href='{{ url_for('grc.framework_detail', framework_id=fw.id) }}' + (this.value ? '?assignee=' + this.value : '')"
+    <select class="form-select form-select-sm" style="width:auto;max-width:220px" id="owner-filter"
+            data-base="{{ url_for('grc.framework_detail', framework_id=fw.id) }}" data-review="{{ review_f }}"
             aria-label="Filter by owner">
       <option value="">Filter by person…</option>
       {% for u in users %}
@@ -65,12 +74,24 @@
       {% endfor %}
     </select>
   </div>
+  <div class="flex flex-wrap gap-2 items-center mt-3" id="review-filter">
+    <span class="text-muted small font-semibold me-2">REVIEW</span>
+    <a href="{{ url_for('grc.framework_detail', framework_id=fw.id, assignee=assignee or None) }}"
+       class="btn btn-sm {% if not review_f %}btn-primary{% else %}btn-outline-secondary{% endif %}">Any</a>
+    {% for key, label in [('overdue', 'Overdue'), ('due_soon', 'Due soon')] %}
+    <a href="{{ url_for('grc.framework_detail', framework_id=fw.id, assignee=assignee or None, review=key) }}"
+       class="btn btn-sm {% if review_f == key %}btn-primary{% else %}btn-outline-secondary{% endif %} review-filter-{{ key }}">
+      {{ label }}{% if review_state is defined %} ({{ review_counts[key] }}){% endif %}</a>
+    {% endfor %}
+  </div>
 </div>
 
 {% if not by_cat %}
 <div class="form-card text-center py-12 text-muted">
   <i class="bi bi-person-check text-4xl block mb-2 opacity-50"></i>
-  {% if assignee == 'me' %}No controls in this framework are assigned to you.{% else %}No controls match this filter.{% endif %}
+  {% if review_f == 'overdue' %}No overdue controls match this filter.
+  {% elif review_f == 'due_soon' %}No controls are due in the next 14 days for this filter.
+  {% elif assignee == 'me' %}No controls in this framework are assigned to you.{% else %}No controls match this filter.{% endif %}
 </div>
 {% endif %}
 
@@ -81,7 +102,7 @@
   <span class="text-muted small">({{ controls | length }})</span>
   {% if current_user.is_admin %}
   <select class="form-select form-select-sm ms-auto section-assign" style="width:auto;max-width:260px;font-size:0.75rem"
-          data-ids="{{ controls | map(attribute='id') | join(',') }}" aria-label="Assign section {{ category }}">
+          data-ids="{{ controls | map(attribute='id') | join(',') }}" data-category="{{ category }}" aria-label="Assign section {{ category }}">
     <option value="">Assign unassigned in section to…</option>
     {% for u in users %}<option value="{{ u.id }}">{{ u.username }}</option>{% endfor %}
   </select>
@@ -95,7 +116,7 @@
         <th style="width:100px">Control</th>
         <th>Title</th>
         <th style="width:160px">Status</th>
-        <th style="width:160px">Owner</th>
+        <th style="width:190px">Owner / Review</th>
         <th>Notes</th>
         <th style="width:90px" class="text-center">Evidence</th>
         <th style="width:110px">Assessed</th>
@@ -106,7 +127,10 @@
       {% set a = ctrl.assessment %}
       {% set status = a.status if a else 'not_assessed' %}
       {% set ev_count = ev_counts.get(ctrl.id, 0) %}
-      <tr id="ctrl-row-{{ ctrl.id }}">
+      {# Amendment A1: only the owner or an admin may assess / attach evidence.
+         The rule lives in the backend can_assess() global; never duplicate it here. #}
+      {% set can_edit = can_assess(ctrl, current_user) %}
+      <tr id="ctrl-row-{{ ctrl.id }}"{% if not can_edit %} class="ctrl-readonly"{% endif %}>
         <td class="font-monospace text-muted small">{{ ctrl.control_id }}</td>
         <td>
           <div class="font-semibold small">{{ ctrl.title }}</div>
@@ -117,6 +141,8 @@
         <td>
           <select class="form-select form-select-sm status-select"
                   data-ctrl="{{ ctrl.id }}"
+                  {% if not can_edit %}disabled aria-disabled="true" title="Only the owner or an admin can assess this control"{% endif %}
+                  aria-label="Assessment status of {{ ctrl.control_id }}"
                   style="background:var(--bg-input);border-color:var(--border-color);font-size:0.75rem;
                   color:{% if status == 'compliant' %}#15803d{% elif status == 'partial' %}#b45309{% elif status == 'non_compliant' %}#c62828{% elif status == 'not_applicable' %}#64748b{% else %}#64748b{% endif %}">
             <option value="not_assessed"   {% if status == 'not_assessed'   %}selected{% endif %} style="color:#64748b">Not Assessed</option>
@@ -144,18 +170,33 @@
             {{ ctrl.assignee.username if ctrl.assignee else '—' }}
           </span>
           {% endif %}
+          <div class="flex items-center gap-1 mt-1">
+            <span id="review-cell-{{ ctrl.id }}">{{ review_badge(ctrl) }}</span>
+            {% if current_user.is_admin %}
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ms-auto schedule-btn"
+                    {% if ctrl.assigned_to not in user_names %}style="display:none"{% endif %}
+                    data-ctrl="{{ ctrl.id }}" data-ref="{{ ctrl.control_id }}"
+                    data-due="{{ ctrl.due_date.strftime('%Y-%m-%d') if ctrl.due_date else '' }}"
+                    data-interval="{{ ctrl.review_interval_days or '' }}"
+                    title="Set due date / review cadence" aria-label="Set due date for {{ ctrl.control_id }}">
+              <i class="bi bi-calendar-event"></i>
+            </button>
+            {% endif %}
+          </div>
         </td>
         <td>
           <input type="text" class="form-control form-control-sm notes-input"
                  data-ctrl="{{ ctrl.id }}"
                  value="{{ a.notes or '' }}"
-                 placeholder="Assessment notes…"
+                 {% if can_edit %}placeholder="Assessment notes…"
+                 {% else %}disabled readonly aria-disabled="true" placeholder="—" title="Only the owner or an admin can assess this control"{% endif %}
+                 aria-label="Assessment notes for {{ ctrl.control_id }}"
                  style="background:var(--bg-input);color:var(--text);border-color:var(--border-color);font-size:0.75rem">
         </td>
         <td class="text-center">
           <button class="btn btn-sm btn-outline-secondary py-0 px-2 ev-btn"
-                  onclick="openEvidence({{ ctrl.id }}, '{{ ctrl.control_id | e }}', '{{ ctrl.title | e | truncate(40) }}')"
-                  title="Manage evidence files">
+                  onclick="openEvidence({{ ctrl.id }}, {{ ctrl.control_id | tojson | forceescape }}, {{ ctrl.title | truncate(40) | tojson | forceescape }}, {{ 'true' if can_edit else 'false' }})"
+                  title="{{ 'Manage evidence files' if can_edit else 'View evidence files' }}">
             <i class="bi bi-paperclip me-1"></i>
             <span class="ev-count-{{ ctrl.id }}{% if ev_count %} text-info{% endif %}">
               {{ ev_count or '' }}
@@ -175,6 +216,54 @@
 </div>
 {% endfor %}
 
+{% if current_user.is_admin %}
+<!-- ── Assign / due-date Modal ─────────────────────────────────────────────── -->
+<div class="modal fade" id="assignModal" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
+      <form id="assignForm" novalidate>
+        <div class="modal-header" style="border-color:var(--border-color)">
+          <div>
+            <h6 class="modal-title mb-0"><i class="bi bi-person-check me-2"></i><span id="assign-modal-title">Assign control</span></h6>
+            <div class="text-muted small" id="assign-modal-summary"></div>
+          </div>
+          <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label class="form-label small text-muted" for="assign-due-date">Due date <span class="opacity-75">(optional)</span></label>
+              <input type="date" id="assign-due-date" name="due_date" class="form-control form-control-sm"
+                     min="{{ now() | localdt('%Y-%m-%d') }}">
+              <div class="form-text" style="font-size:0.7rem">Deadline for the owner to assess the control.</div>
+              <label class="small text-muted mt-1 flex items-center gap-1" id="assign-clear-due-wrap" style="display:none">
+                <input type="checkbox" id="assign-clear-due"> Remove due date
+              </label>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted" for="assign-review-interval">Review every N days <span class="opacity-75">(optional)</span></label>
+              <input type="number" id="assign-review-interval" name="review_interval_days" class="form-control form-control-sm"
+                     min="1" max="1095" step="1" inputmode="numeric" placeholder="365">
+              <div class="form-text" style="font-size:0.7rem">1–1095. Blank keeps the current setting.</div>
+              <label class="small text-muted mt-1 flex items-center gap-1" id="assign-clear-interval-wrap" style="display:none">
+                <input type="checkbox" id="assign-clear-interval"> Use default interval
+              </label>
+            </div>
+          </div>
+          <div id="assign-error" class="small mt-3" style="color:#c62828" role="alert"></div>
+        </div>
+        <div class="modal-footer" style="border-color:var(--border-color)">
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="assign-confirm">
+            <i class="bi bi-check2 me-1"></i><span id="assign-confirm-label">Assign</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
 <!-- ── Evidence Modal ──────────────────────────────────────────────────────── -->
 <div class="modal fade" id="evidenceModal" tabindex="-1">
   <div class="modal-dialog modal-lg">
@@ -191,9 +280,11 @@
         <!-- Existing files list -->
         <div id="ev-file-list" class="mb-6"></div>
 
-        <!-- Upload form -->
-        {% if current_user.is_admin %}
-        <div style="border-t:1px solid var(--border-color);padding-top:1rem">
+        <!-- Upload form: shown per control by openEvidence() when can_assess(ctrl) -->
+        <div class="text-muted small" id="ev-upload-locked" style="display:none">
+          <i class="bi bi-lock me-1"></i>Only the owner or an admin can attach evidence to this control.
+        </div>
+        <div id="ev-upload-section" style="border-top:1px solid var(--border-color);padding-top:1rem;display:none">
           <div class="font-semibold small text-muted mb-2">ATTACH NEW FILE</div>
           <div class="mb-2">
             <input type="file" id="ev-file-input" class="form-control form-control-sm"
@@ -212,7 +303,6 @@
           </button>
           <span id="ev-upload-status" class="ms-4 small text-muted"></span>
         </div>
-        {% endif %}
 
       </div>
       <div class="modal-footer" style="border-color:var(--border-color)">
@@ -238,6 +328,20 @@ let _saveTimers = {};
 let _evControlId = null;
 const evModal = new bootstrap.Modal(document.getElementById('evidenceModal'));
 
+/* ── Review badge (mirrors grc/_review_badge.html) ─────────────────────────── */
+function _renderReviewCell(ctrlId, rs) {
+  const cell = document.getElementById(`review-cell-${ctrlId}`);
+  if (!cell || rs === undefined) return;
+  if (!rs) { cell.innerHTML = ''; return; }
+  const d = escHtml(rs.date || ''), reason = escHtml(rs.reason || '');
+  if (rs.state === 'overdue')
+    cell.innerHTML = `<span class="badge review-badge review-overdue" style="background:#c62828;color:#fff;white-space:nowrap" title="${reason} (was due ${d})"><i class="bi bi-alarm me-1"></i>Overdue</span>`;
+  else if (rs.state === 'due_soon')
+    cell.innerHTML = `<span class="badge review-badge review-due-soon" style="background:#b45309;color:#fff;white-space:nowrap" title="${reason}"><i class="bi bi-hourglass-split me-1"></i>Due ${d}</span>`;
+  else
+    cell.innerHTML = `<span class="review-badge review-ok text-muted" style="font-size:0.7rem;white-space:nowrap" title="${reason}">${rs.kind === 'due_date' ? 'Assess by' : 'Next review'} ${d}</span>`;
+}
+
 /* ── Compliance assessment ────────────────────────────────────────────────── */
 function scheduleAssess(ctrlId) {
   clearTimeout(_saveTimers[ctrlId]);
@@ -247,14 +351,25 @@ function scheduleAssess(ctrlId) {
 async function assessControl(ctrlId) {
   const select = document.querySelector(`.status-select[data-ctrl="${ctrlId}"]`);
   const notes  = document.querySelector(`.notes-input[data-ctrl="${ctrlId}"]`);
-  if (!select) return;
+  // Read-only rows (can_assess false) must never autosave.
+  if (!select || select.disabled) return;
   const fd = new FormData();
   fd.append('status', select.value);
   fd.append('notes',  notes?.value || '');
   const res  = await fetch(`/grc/compliance/assess/${ctrlId}`, {method:'POST', body:fd});
-  const data = await res.json();
-  if (!data.ok) return;
+  let data = {};
+  try { data = await res.json(); } catch (_) { data = {ok:false}; }
+  if (!data.ok) {
+    if (res.status === 403) {
+      // Server is the source of truth: lock the row if the rule changed under us.
+      select.disabled = true;
+      if (notes) notes.disabled = true;
+      select.title = data.error || 'Only the owner or an admin can assess this control';
+    }
+    return;
+  }
   select.style.color = STATUS_COLORS[data.status] || '#64748b';
+  _renderReviewCell(ctrlId, data.review_state);
   const cell = document.getElementById(`assessed-at-${ctrlId}`);
   if (cell) {
     const now = new Date().toISOString().slice(0,10);
@@ -262,46 +377,184 @@ async function assessControl(ctrlId) {
   }
 }
 
-document.querySelectorAll('.status-select').forEach(sel => {
+document.querySelectorAll('.status-select:not(:disabled)').forEach(sel => {
   sel.addEventListener('change', () => assessControl(sel.dataset.ctrl));
 });
-document.querySelectorAll('.notes-input').forEach(inp => {
+document.querySelectorAll('.notes-input:not(:disabled)').forEach(inp => {
   inp.addEventListener('input', () => scheduleAssess(inp.dataset.ctrl));
 });
 
 /* ── Control owners ────────────────────────────────────────────────────── */
-async function assignControls(ids, userId, onlyUnassigned) {
+document.getElementById('owner-filter')?.addEventListener('change', e => {
+  const p = new URLSearchParams();
+  if (e.target.value) p.set('assignee', e.target.value);
+  if (e.target.dataset.review) p.set('review', e.target.dataset.review);
+  const qs = p.toString();
+  location.href = e.target.dataset.base + (qs ? '?' + qs : '');
+});
+
+async function assignControls(ids, userId, onlyUnassigned, extra) {
   const res = await fetch('/grc/compliance/assign', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({control_ids: ids, user_id: userId || null, only_unassigned: !!onlyUnassigned}),
+    body: JSON.stringify(Object.assign(
+      {control_ids: ids, user_id: userId || null, only_unassigned: !!onlyUnassigned}, extra || {})),
   });
   const data = await res.json().catch(() => ({ok: false, error: 'Request failed'}));
   if (!data.ok) showToast(data.error || 'Assignment failed', 'danger');
   return data;
 }
 
+/* Assign modal: picking an owner (row or section) or the calendar button opens
+   it so an optional due date / review cadence can go with the assignment. */
+const assignModalEl = document.getElementById('assignModal');
+const assignModal   = assignModalEl ? new bootstrap.Modal(assignModalEl) : null;
+const dueInput      = document.getElementById('assign-due-date');
+const intervalInput = document.getElementById('assign-review-interval');
+const assignErr     = document.getElementById('assign-error');
+const clearDue      = document.getElementById('assign-clear-due');
+const clearInterval = document.getElementById('assign-clear-interval');
+let _pendingAssign  = null;
+
+/* "Remove due date" / "Use default interval": disable the input and send the
+   clear flag instead of a value. Only offered when there's something to clear. */
+function _setupClear(box, wrap, input, show) {
+  document.getElementById(wrap).style.display = show ? '' : 'none';
+  box.checked = false;
+  input.disabled = false;
+}
+clearDue?.addEventListener('change', () => { dueInput.disabled = clearDue.checked; if (clearDue.checked) dueInput.value = ''; });
+clearInterval?.addEventListener('change', () => { intervalInput.disabled = clearInterval.checked; if (clearInterval.checked) intervalInput.value = ''; });
+
+function _todayLocal() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function openAssignModal(pending, title, summary, due, interval) {
+  if (!assignModal) return;
+  _pendingAssign = pending;
+  document.getElementById('assign-modal-title').textContent = title;
+  document.getElementById('assign-modal-summary').textContent = summary;
+  document.getElementById('assign-confirm-label').textContent = pending.mode === 'schedule' ? 'Save' : 'Assign';
+  // Server min is the app-timezone date; don't let a stale page allow yesterday.
+  if (!dueInput.min || dueInput.min < _todayLocal()) dueInput.min = _todayLocal();
+  dueInput.value = due || '';
+  intervalInput.value = interval || '';
+  const sched = pending.mode === 'schedule';
+  _setupClear(clearDue, 'assign-clear-due-wrap', dueInput, sched && !!due);
+  _setupClear(clearInterval, 'assign-clear-interval-wrap', intervalInput, sched && !!interval);
+  assignErr.textContent = '';
+  [dueInput, intervalInput].forEach(i => _markInvalid(i, false));
+  assignModal.show();
+  dueInput.focus();
+}
+
+function _markInvalid(el, bad) {   // main.css has no invalid-field class; inline red border
+  el.style.borderColor = bad ? '#c62828' : '';
+  el.setAttribute('aria-invalid', bad ? 'true' : 'false');
+}
+
+function _validateAssignFields() {
+  const extra = {};
+  let err = '';
+  [dueInput, intervalInput].forEach(i => _markInvalid(i, false));
+  if (clearDue?.checked) extra.clear_due_date = true;
+  if (clearInterval?.checked) extra.clear_review_interval = true;
+  const due = dueInput.disabled ? '' : dueInput.value.trim();
+  if (due) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) { err = 'Enter a valid due date.'; _markInvalid(dueInput, true); }
+    else if (dueInput.min && due < dueInput.min) { err = 'The due date must be today or later.'; _markInvalid(dueInput, true); }
+    else extra.due_date = due;
+  }
+  const iv = intervalInput.disabled ? '' : intervalInput.value.trim();
+  if (iv) {
+    const n = Number(iv);
+    if (!Number.isInteger(n) || n < 1 || n > 1095) {
+      err = err || 'Review interval must be a whole number of days from 1 to 1095.';
+      _markInvalid(intervalInput, true);
+    } else extra.review_interval_days = n;
+  }
+  return {extra, err};
+}
+
+document.getElementById('assignForm')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!_pendingAssign) return;
+  const {extra, err} = _validateAssignFields();
+  if (err) { assignErr.textContent = err; return; }
+  const p = _pendingAssign;
+  const btn = document.getElementById('assign-confirm');
+  btn.disabled = true;
+  const data = await assignControls(p.ids, p.userId, p.onlyUnassigned, extra);
+  btn.disabled = false;
+  if (!data.ok) { assignErr.textContent = data.error || 'Assignment failed'; return; }
+  _pendingAssign = null;
+  assignModal.hide();
+  if (Object.keys(extra).length) { location.reload(); return; }   // badges depend on the new dates
+  // An owner change starts a new assignment cycle on the server, so a due
+  // date that was already satisfied is pending again: redraw from the server.
+  const _hadDue = id => !!document.querySelector(`.schedule-btn[data-ctrl="${id}"]`)?.dataset.due;
+  if ((data.changed || []).some(_hadDue)) { location.reload(); return; }
+  if (p.mode === 'row') {
+    p.sel.value = p.userId; p.sel.dataset.prev = p.userId; p.sel.title = 'Assigned just now';
+    _toggleSchedule(p.sel.dataset.ctrl, true);
+  } else if (p.mode === 'section') {
+    data.changed.forEach(id => {
+      const s = document.querySelector(`.owner-select[data-ctrl="${id}"]`);
+      if (s) { s.value = p.userId; s.dataset.prev = p.userId; }
+      _toggleSchedule(id, true);
+    });
+    showToast(`${data.changed.length} control(s) assigned to ${data.assignee.username}`, 'success');
+  }
+});
+
+function _toggleSchedule(ctrlId, show) {
+  const b = document.querySelector(`.schedule-btn[data-ctrl="${ctrlId}"]`);
+  if (!b) return;
+  b.style.display = show ? '' : 'none';
+  if (!show) { b.dataset.due = ''; }
+}
+
+function _optText(sel) { return sel.options[sel.selectedIndex]?.text || ''; }
+
 document.querySelectorAll('.owner-select').forEach(sel => {
   sel.dataset.prev = sel.value;
   sel.addEventListener('change', async () => {
-    const data = await assignControls([+sel.dataset.ctrl], sel.value, false);
-    if (data.ok) { sel.dataset.prev = sel.value; sel.title = sel.value ? 'Assigned just now' : ''; }
-    else sel.value = sel.dataset.prev;
+    const userId = sel.value, name = _optText(sel);
+    if (!userId) {   // unassign: no dates to set, do it straight away
+      const btn = document.querySelector(`.schedule-btn[data-ctrl="${sel.dataset.ctrl}"]`);
+      const hadDue = !!btn?.dataset.due;
+      const data = await assignControls([+sel.dataset.ctrl], '', false);
+      if (!data.ok) { sel.value = sel.dataset.prev; return; }
+      if (hadDue) { location.reload(); return; }   // unassign cleared the due date; redraw the badge
+      sel.dataset.prev = ''; sel.title = '';
+      _toggleSchedule(sel.dataset.ctrl, false);
+      return;
+    }
+    sel.value = sel.dataset.prev;   // only takes effect once the modal is confirmed
+    const ref = document.querySelector(`#ctrl-row-${sel.dataset.ctrl} td`)?.textContent.trim() || 'control';
+    openAssignModal({mode: 'row', ids: [+sel.dataset.ctrl], userId, onlyUnassigned: false, sel},
+                    'Assign control', `${ref} → ${name}`);
   });
 });
 
 document.querySelectorAll('.section-assign').forEach(sel => {
-  sel.addEventListener('change', async () => {
+  sel.addEventListener('change', () => {
     if (!sel.value) return;
-    const ids = sel.dataset.ids.split(',').map(Number);
-    const data = await assignControls(ids, sel.value, true);
-    if (data.ok) {
-      data.changed.forEach(id => {
-        const s = document.querySelector(`.owner-select[data-ctrl="${id}"]`);
-        if (s) { s.value = sel.value; s.dataset.prev = sel.value; }
-      });
-      showToast(`${data.changed.length} control(s) assigned to ${data.assignee.username}`, 'success');
-    }
+    const userId = sel.value, name = _optText(sel);
     sel.value = '';
+    openAssignModal({mode: 'section', ids: sel.dataset.ids.split(',').map(Number), userId, onlyUnassigned: true},
+                    'Assign section', `Unassigned controls in "${sel.dataset.category}" → ${name}`);
+  });
+});
+
+document.querySelectorAll('.schedule-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const sel = document.querySelector(`.owner-select[data-ctrl="${btn.dataset.ctrl}"]`);
+    if (!sel || !sel.value) return;
+    openAssignModal({mode: 'schedule', ids: [+btn.dataset.ctrl], userId: sel.value, onlyUnassigned: false},
+                    'Due date & review cadence', `${btn.dataset.ref} (owner: ${_optText(sel)})`,
+                    btn.dataset.due, btn.dataset.interval);
   });
 });
 
@@ -344,8 +597,10 @@ function _renderFiles(files) {
   `).join('');
 }
 
-async function openEvidence(ctrlId, ctrlRef, ctrlTitle) {
+async function openEvidence(ctrlId, ctrlRef, ctrlTitle, canUpload) {
   _evControlId = ctrlId;
+  document.getElementById('ev-upload-section').style.display = canUpload ? '' : 'none';
+  document.getElementById('ev-upload-locked').style.display  = canUpload ? 'none' : '';
   document.getElementById('ev-modal-subtitle').textContent = `${ctrlRef} — ${ctrlTitle}`;
   document.getElementById('ev-file-list').innerHTML = '<div class="text-muted small py-2">Loading…</div>';
   document.getElementById('ev-upload-status').textContent = '';
@@ -373,7 +628,9 @@ async function uploadEvidence() {
   statusEl.textContent = 'Uploading…';
 
   const res  = await fetch('/grc/evidence/upload', {method:'POST', body:fd});
-  const data = await res.json();
+  let data;
+  try { data = await res.json(); }
+  catch (_) { data = {ok:false, error: res.status === 403 ? 'Only the owner or an admin can attach evidence to this control.' : `HTTP ${res.status}`}; }
   btn.disabled = false;
 
   if (!data.ok) { statusEl.textContent = `Error: ${data.error}`; return; }

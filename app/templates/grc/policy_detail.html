@@ -43,7 +43,7 @@
     <div class="text-muted small">v{{ p.version }}</div>
     <div class="text-muted small">Owner: {{ p.owner.username if p.owner else '—' }}</div>
     <div class="text-muted small">
-      Review: {% if p.review_date %}{{ p.review_date | localdt('%Y-%m-%d') }}{% else %}—{% endif %}
+      Review: {% if p.review_date %}{{ p.review_date.strftime('%Y-%m-%d') }}{% else %}—{% endif %}
     </div>
     {% if p.approver %}
     <div class="text-muted small">Approved by {{ p.approver.username }}{% if p.approved_at %} on {{ p.approved_at | localdt('%Y-%m-%d') }}{% endif %}</div>

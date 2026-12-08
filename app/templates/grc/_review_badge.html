@@ -1,0 +1,29 @@
+{#- Review / due-date badge for GRC objects (ComplianceControl, Policy, RiskEntry).
+    Driven by the `review_state(obj)` Jinja global (app/grc/review_status.py):
+      overdue  -> red "Overdue" badge
+      due_soon -> amber "Due YYYY-MM-DD" badge
+      ok       -> muted "<ok_label> YYYY-MM-DD" text
+    Renders nothing when nothing is scheduled or the global isn't registered.
+    Usage: {% from "grc/_review_badge.html" import review_badge %}
+           {{ review_badge(ctrl) }}  /  {{ review_badge(risk, ok_label='Target') }} -#}
+{% macro review_badge(obj, ok_label='Next review', empty='') -%}
+{%- set rs = review_state(obj) if review_state is defined else none -%}
+{%- if rs -%}
+{#- rs.day is already the display day: stored UTC date for date-only kinds,
+    app-timezone date for next_review. Never run it through localdt. -#}
+{%- set d = rs.day.strftime('%Y-%m-%d') if rs.day else '' -%}
+{%- if rs.state == 'overdue' -%}
+<span class="badge review-badge review-overdue" style="background:#c62828;color:#fff;white-space:nowrap"
+      title="{{ rs.reason }}{% if d %} (was due {{ d }}){% endif %}">
+  <i class="bi bi-alarm me-1"></i>Overdue
+</span>
+{%- elif rs.state == 'due_soon' -%}
+<span class="badge review-badge review-due-soon" style="background:#b45309;color:#fff;white-space:nowrap"
+      title="{{ rs.reason }}">
+  <i class="bi bi-hourglass-split me-1"></i>Due {{ d }}
+</span>
+{%- else -%}
+<span class="review-badge review-ok text-muted" style="font-size:0.7rem;white-space:nowrap" title="{{ rs.reason }}">{{ 'Assess by' if rs.kind == 'due_date' else ok_label }} {{ d }}</span>
+{%- endif -%}
+{%- else -%}{{ empty }}{%- endif -%}
+{%- endmacro %}

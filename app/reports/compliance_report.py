@@ -4,6 +4,7 @@ Generate a professional compliance audit report PDF using ReportLab.
 import io
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape as _esc
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -81,6 +82,23 @@ def _page_footer(canvas, doc):
     canvas.restoreState()
 
 
+def overdue_review_rows(controls, now=None):
+    """Rows for the "Overdue reviews" section: one per control whose
+    review_state is overdue, oldest first. Each row is
+    (control_id, title, owner username or "Unassigned", "YYYY-MM-DD", reason)."""
+    from ..grc.review_status import review_state
+    rows = []
+    for c in controls:
+        st = review_state(c, now)
+        if st and st["state"] == "overdue":
+            owner = getattr(c, "assignee", None)
+            rows.append((st["day"], c.control_id or str(c.id), c.title or "",
+                         owner.username if owner else "Unassigned", st["reason"]))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return [(cid, title, owner, d.strftime("%Y-%m-%d"), reason)
+            for d, cid, title, owner, reason in rows]
+
+
 def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
     """
     fw              : ComplianceFramework ORM object
@@ -120,8 +138,8 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
                               ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     header_content = Table([[bar, [
         Paragraph("COMPLIANCE AUDIT REPORT", S["cover_sub"]),
-        Paragraph(fw.name, S["cover_h1"]),
-        Paragraph(f"Version {fw.version}" if fw.version else "", S["cover_ver"]),
+        Paragraph(_esc(fw.name or ""), S["cover_h1"]),
+        Paragraph(f"Version {_esc(fw.version)}" if fw.version else "", S["cover_ver"]),
     ]]], colWidths=[8 * mm, None])
     header_content.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -132,7 +150,7 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
     story.append(Spacer(1, 8 * mm))
 
     if fw.description:
-        story.append(Paragraph(fw.description, S["body"]))
+        story.append(Paragraph(_esc(fw.description), S["body"]))
         story.append(Spacer(1, 4 * mm))
 
     now = datetime.now(timezone.utc)
@@ -222,13 +240,41 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
         ("LINEBELOW",     (0, 0), (-1, 0), 1, SLATE),
     ]))
     story.append(ct)
+
+    # ── Overdue reviews ───────────────────────────────────────────────────────
+    story.append(Spacer(1, 6 * mm))
+    story.append(Paragraph("Overdue reviews", S["h2"]))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=4))
+    overdue = overdue_review_rows(all_controls)
+    if overdue:
+        od_rows = [["Control", "Title", "Owner", "Due / review", "Reason"]]
+        for cid, title, owner, when, reason in overdue:
+            od_rows.append([Paragraph(_esc(cid), S["small"]), Paragraph(_esc(title), S["small"]),
+                            Paragraph(_esc(owner), S["small"]), when, reason])
+        od = Table(od_rows, colWidths=[22 * mm, 62 * mm, 26 * mm, 22 * mm, 28 * mm], repeatRows=1)
+        od.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (-1, 0), DARK),
+            ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
+            ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE",      (0, 0), (-1, -1), 7.5),
+            ("TEXTCOLOR",     (3, 1), (4, -1), RED),
+            ("ROWBACKGROUNDS",(0, 1), (-1, -1), [WHITE, LGRAY]),
+            ("VALIGN",        (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING",    (0, 0), (-1, -1), 1.5 * mm),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5 * mm),
+            ("GRID",          (0, 0), (-1, -1), 0.3, BORDER),
+            ("LINEBELOW",     (0, 0), (-1, 0), 1, SLATE),
+        ]))
+        story.append(od)
+    else:
+        story.append(Paragraph("None", S["body"]))
     story.append(PageBreak())
 
     # ── Control Details ───────────────────────────────────────────────────────
     story.append(Paragraph("Control Assessment Details", S["h2"]))
 
     for cat, controls in by_cat.items():
-        story.append(Paragraph(cat, S["h3"]))
+        story.append(Paragraph(_esc(cat or "Uncategorised"), S["h3"]))
         story.append(HRFlowable(width="100%", thickness=0.3, color=BORDER, spaceAfter=2))
 
         for ctrl in controls:
@@ -242,8 +288,8 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
 
             # Header row: control ID + title + status badge
             hdr = Table([[
-                Paragraph(f'<font color="#475569"><b>{ctrl.control_id}</b></font>', S["body"]),
-                Paragraph(f'<b>{ctrl.title}</b>', S["body"]),
+                Paragraph(f'<font color="#475569"><b>{_esc(ctrl.control_id or "")}</b></font>', S["body"]),
+                Paragraph(f'<b>{_esc(ctrl.title or "")}</b>', S["body"]),
                 Paragraph(f'<b><font color="{_hex(status_color)}">{status_label}</font></b>', S["body"]),
             ]], colWidths=[22 * mm, 105 * mm, 33 * mm])
             hdr.setStyle(TableStyle([
@@ -259,7 +305,7 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
 
             # Description row (if present)
             if ctrl.description:
-                desc_tbl = Table([[Paragraph(ctrl.description, S["small"])]],
+                desc_tbl = Table([[Paragraph(_esc(ctrl.description), S["small"])]],
                                   colWidths=[160 * mm])
                 desc_tbl.setStyle(TableStyle([
                     ("LEFTPADDING",   (0, 0), (-1, -1), 25 * mm),
@@ -272,7 +318,6 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
             # Notes + assessor row
             owner = getattr(ctrl, "assignee", None)
             if notes or (a and a.assessed_at) or owner:
-                from xml.sax.saxutils import escape as _esc
                 assessor_str = ""
                 if a and a.assessed_at:
                     assessor_str = a.assessed_at.strftime("%Y-%m-%d")
@@ -282,7 +327,7 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
                     assessor_str = (f"<i>Owner:</i> {_esc(owner.username)}"
                                     + (f"<br/>{assessor_str}" if assessor_str else ""))
                 detail_tbl = Table([[
-                    Paragraph(f"<i>Notes:</i> {notes}" if notes else "", S["small"]),
+                    Paragraph(f"<i>Notes:</i> {_esc(notes)}" if notes else "", S["small"]),
                     Paragraph(assessor_str, S["small"]),
                 ]], colWidths=[120 * mm, 40 * mm])
                 detail_tbl.setStyle(TableStyle([
@@ -299,9 +344,9 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
                 for ef in ev_files:
                     size_str = _fmt_size(ef.file_size)
                     date_str = ef.uploaded_at.strftime("%Y-%m-%d")
-                    desc_str = f" — {ef.description}" if ef.description else ""
+                    desc_str = f" — {_esc(ef.description)}" if ef.description else ""
                     ev_tbl = Table([[
-                        Paragraph(f"📎 {ef.filename}  ({size_str}, {date_str}){desc_str}", S["ev"]),
+                        Paragraph(f"📎 {_esc(ef.filename)}  ({size_str}, {date_str}){desc_str}", S["ev"]),
                     ]], colWidths=[160 * mm])
                     ev_tbl.setStyle(TableStyle([
                         ("LEFTPADDING",   (0, 0), (-1, -1), 28 * mm),

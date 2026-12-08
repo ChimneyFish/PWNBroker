@@ -80,6 +80,40 @@
   </div>
 </div>
 
+<!-- Reviews: overdue / due-soon counts (controls, policies, risks) -->
+{% if review_summary is defined and review_summary %}
+<div class="form-card mb-6" id="reviews-card">
+  <div class="flex items-center gap-2 mb-3">
+    <i class="bi bi-calendar-check text-primary"></i>
+    <span class="font-semibold">Reviews</span>
+    <span class="text-muted small ms-1">overdue and due within 14 days</span>
+  </div>
+  <div class="row g-3">
+    {% for key, label, icon, over_url, soon_url in [
+        ('controls', 'Controls', 'bi-clipboard-check', url_for('grc.compliance', review='overdue'), url_for('grc.compliance', review='due_soon')),
+        ('policies', 'Policies', 'bi-file-text', url_for('grc.policies', review='overdue'), url_for('grc.policies', review='due_soon')),
+        ('risks', 'Risks', 'bi-exclamation-triangle', url_for('grc.risks', status='open', review='overdue'), url_for('grc.risks', status='open', review='due_soon'))
+    ] %}
+    {% set rs = review_summary.get(key) or {} %}
+    {% set n_over = rs.get('overdue', 0) or 0 %}
+    {% set n_soon = rs.get('due_soon', 0) or 0 %}
+    <div class="col-md-4">
+      <div class="flex items-center justify-between rounded px-4 py-2 review-summary-{{ key }}"
+           style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+        <span class="small font-semibold"><i class="bi {{ icon }} me-2 text-muted"></i>{{ label }}</span>
+        <span class="flex gap-3 small">
+          <a href="{{ over_url }}" class="no-underline review-count-overdue" title="Overdue {{ label | lower }}"
+             style="color:{{ '#c62828' if n_over else '#64748b' }}"><span class="font-semibold">{{ n_over }}</span> overdue</a>
+          <a href="{{ soon_url }}" class="no-underline review-count-due-soon" title="{{ label }} due within 14 days"
+             style="color:{{ '#b45309' if n_soon else '#64748b' }}"><span class="font-semibold">{{ n_soon }}</span> due soon</a>
+        </span>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+
 <!-- CVE Intel enrichment status bar -->
 <div class="form-card mb-6 py-2 px-4 flex items-center gap-4 flex-wrap">
   <div class="small text-muted font-semibold">CVE INTEL</div>
@@ -165,6 +199,18 @@
           <span class="text-danger">✗ {{ s.non_compliant }} gap</span>
           <span class="text-muted">{{ s.not_assessed }} unassessed</span>
         </div>
+        {% if s.review is defined and (s.review.overdue or s.review.due_soon) %}
+        <div class="flex gap-2 mt-1" style="font-size:0.65rem">
+          {% if s.review.overdue %}
+          <a href="{{ url_for('grc.framework_detail', framework_id=s.framework.id, review='overdue') }}"
+             class="badge no-underline fw-review-overdue" style="background:#c62828;color:#fff">{{ s.review.overdue }} overdue</a>
+          {% endif %}
+          {% if s.review.due_soon %}
+          <a href="{{ url_for('grc.framework_detail', framework_id=s.framework.id, review='due_soon') }}"
+             class="badge no-underline fw-review-due-soon" style="background:#b45309;color:#fff">{{ s.review.due_soon }} due soon</a>
+          {% endif %}
+        </div>
+        {% endif %}
       </div>
       {% endfor %}
       <div class="mt-2">

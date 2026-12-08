@@ -94,6 +94,12 @@ def create_app(config_class=Config):
     from .version import __version__ as _app_version
     app.jinja_env.globals["app_version"] = _app_version
 
+    from .grc.review_status import review_state as _review_state
+    app.jinja_env.globals["review_state"] = _review_state
+
+    from .grc.access import can_assess as _can_assess
+    app.jinja_env.globals["can_assess"] = _can_assess
+
     @app.template_global("now")
     def _now():
         from datetime import datetime, timezone
@@ -458,6 +464,8 @@ def _migrate_columns(app):
             ("assigned_to", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
             ("assigned_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
             ("assigned_at", "DATETIME"),
+            ("due_date",    "DATETIME"),
+            ("review_interval_days", "INTEGER"),
         ],
         "monitored_mailboxes": [
             ("admin_disabled", "BOOLEAN DEFAULT 0"),

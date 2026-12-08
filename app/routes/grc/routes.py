@@ -12,6 +12,11 @@ from ...models import (RiskEntry, ComplianceFramework, ComplianceControl,
                        ControlAssessment, Policy, User, Asset, CVEEnrichment,
                        VulnTicket, EvidenceFile)
 from ...extensions import db
+from ...grc.review_status import (review_state, review_counts, filter_by_review,
+                                  next_review_for, app_today, format_review_day,
+                                  KIND_NEXT_REVIEW,
+                                  MIN_REVIEW_DAYS, MAX_REVIEW_DAYS)
+from ...grc.access import can_assess, ASSESS_DENIED_MSG
 from ..decorators import admin_required
 
 _ALLOWED_EXTS = {
@@ -71,6 +76,21 @@ def index():
 
     policies = Policy.query.all()
 
+    # Review cadence: overdue / due-soon counts (app/grc/review_status.py).
+    from sqlalchemy.orm import selectinload
+    all_controls = (ComplianceControl.query
+                    .options(selectinload(ComplianceControl.assessment)).all())
+    review_summary = {
+        "controls": review_counts(all_controls),
+        "policies": review_counts(policies),
+        "risks":    review_counts(risks),
+    }
+    by_fw = {}
+    for c in all_controls:
+        by_fw.setdefault(c.framework_id, []).append(c)
+    for row in fw_summary:
+        row["review"] = review_counts(by_fw.get(row["framework"].id, []))
+
     # Risk heatmap: count risks per (likelihood, impact) cell
     heatmap = {}
     for r in open_r:
@@ -109,7 +129,8 @@ def index():
                            top_cves=top_cves,
                            tactic_counts=tactic_counts,
                            enriched_count=enriched_count,
-                           total_cve_count=total_cve_count)
+                           total_cve_count=total_cve_count,
+                           review_summary=review_summary)
 
 
 # ── Acceptable Risk ───────────────────────────────────────────────────────────
@@ -128,10 +149,14 @@ def risks():
     if category_f:
         q = q.filter_by(category=category_f)
     all_risks = q.order_by(RiskEntry.created_at.desc()).all()
+    review_f = _review_filter_arg()
+    if review_f:
+        all_risks = filter_by_review(all_risks, review_f)
     users  = User.query.order_by(User.username).all()
     assets = Asset.query.order_by(Asset.ip_address).all()
     return render_template("grc/risks.html", risks=all_risks,
                            status_filter=status_f, category_filter=category_f,
+                           review_filter=review_f,
                            users=users, assets=assets)
 
 
@@ -308,7 +333,25 @@ def compliance():
         })
     my_controls = (ComplianceControl.query.filter_by(assigned_to=current_user.id)
                    .order_by(ComplianceControl.framework_id, ComplianceControl.control_id).all())
-    return render_template("grc/compliance.html", summaries=summaries, my_controls=my_controls)
+    # ?review=overdue|due_soon: cross-framework list (the dashboard "Reviews"
+    # card links here), same rules and counts as review_summary.controls.
+    review = _review_filter_arg()
+    review_controls = []
+    if review:
+        from sqlalchemy.orm import selectinload
+        everything = (ComplianceControl.query
+                      .options(selectinload(ComplianceControl.assessment),
+                               selectinload(ComplianceControl.framework),
+                               selectinload(ComplianceControl.assignee)).all())
+        keyed = []
+        for c in everything:
+            st = review_state(c)
+            if st and st["state"] == review:
+                keyed.append((st["day"], c.framework_id, c.control_id or "", c))
+        keyed.sort(key=lambda k: k[:3])
+        review_controls = [k[3] for k in keyed]
+    return render_template("grc/compliance.html", summaries=summaries, my_controls=my_controls,
+                           review=review, review_controls=review_controls)
 
 
 @grc_bp.route("/compliance/<int:framework_id>")
@@ -328,6 +371,10 @@ def framework_detail(framework_id):
         shown = [c for c in controls if not c.assigned_to]
     elif assignee.isdigit():
         shown = [c for c in controls if c.assigned_to == int(assignee)]
+    # ?review=overdue | due_soon, same rules as the review_state badges.
+    review = _review_filter_arg()
+    if review:
+        shown = filter_by_review(shown, review)
 
     by_cat = {}
     for c in shown:
@@ -346,7 +393,8 @@ def framework_detail(framework_id):
     )
     return render_template("grc/framework_detail.html",
                            fw=fw, by_cat=by_cat, users=users, ev_counts=ev_counts,
-                           all_controls=controls, assignee=assignee, owner_counts=owner_counts)
+                           all_controls=controls, assignee=assignee, owner_counts=owner_counts,
+                           review=review)
 
 
 @grc_bp.route("/compliance/assign", methods=["POST"])
@@ -373,19 +421,62 @@ def assign_controls():
         if user is None or user.active is False:
             return jsonify(ok=False, error="That user doesn't exist or is disabled."), 400
 
+    # Optional, applied to every control in the request. Validate everything
+    # before touching a row so a bad value saves nothing.
+    due_date, err = _parse_due_date(body.get("due_date"))
+    if err:
+        return jsonify(ok=False, error=err), 400
+    interval, err = _parse_review_interval(body.get("review_interval_days"))
+    if err:
+        return jsonify(ok=False, error=err), 400
+    clear_due = body.get("clear_due_date", False)
+    clear_interval = body.get("clear_review_interval", False)
+    if not isinstance(clear_due, bool) or not isinstance(clear_interval, bool):
+        return jsonify(ok=False, error="clear_due_date / clear_review_interval must be true or false."), 400
+    if clear_due and due_date is not None:
+        return jsonify(ok=False, error="Send either a due date or clear_due_date, not both."), 400
+    if clear_interval and interval is not None:
+        return jsonify(ok=False, error="Send either a review interval or clear_review_interval, not both."), 400
+
     controls = ComplianceControl.query.filter(ComplianceControl.id.in_(ids)).all()
     if body.get("only_unassigned"):
         controls = [c for c in controls if not c.assigned_to]
     now = datetime.now(timezone.utc)
-    changed = []
+    changed, newly_assigned = [], []
     for c in controls:
         new_owner = user.id if user else None
-        if c.assigned_to == new_owner:
-            continue
-        c.assigned_to = new_owner
-        c.assigned_by = current_user.id if user else None
-        c.assigned_at = now if user else None
-        changed.append(c)
+        touched = False
+        if c.assigned_to != new_owner:
+            c.assigned_to = new_owner
+            c.assigned_by = current_user.id if user else None
+            c.assigned_at = now if user else None
+            if user:
+                newly_assigned.append(c)
+            touched = True
+        if not user:
+            # No owner, no owner deadline.
+            if c.due_date is not None:
+                c.due_date = None
+                touched = True
+        elif due_date is not None and _as_utc(c.due_date) != due_date:
+            c.due_date = due_date
+            # A new deadline starts a new cycle: only an assessment made from
+            # now on satisfies it, not one the owner did before.
+            c.assigned_by = current_user.id
+            c.assigned_at = now
+            touched = True
+        elif clear_due and c.due_date is not None:
+            c.due_date = None          # assigned_at is left as is
+            touched = True
+        new_interval = None if clear_interval else interval
+        if (interval is not None or clear_interval) and c.review_interval_days != new_interval:
+            c.review_interval_days = new_interval
+            a = c.assessment
+            if a is not None and a.assessed_at is not None:
+                a.next_review = next_review_for(c, a.assessed_at)   # falls back to the default
+            touched = True
+        if touched:
+            changed.append(c)
     db.session.commit()
 
     if changed:
@@ -393,15 +484,73 @@ def assign_controls():
         refs = ", ".join(c.control_id or str(c.id) for c in changed[:20])
         if len(changed) > 20:
             refs += f" (+{len(changed) - 20} more)"
+        detail = f"{len(changed)} control(s) → {user.username if user else 'unassigned'}"
+        if user and due_date is not None:
+            detail += f" | due {due_date:%Y-%m-%d}"
+        if user and clear_due:
+            detail += " | due date cleared"
+        if interval is not None:
+            detail += f" | review every {interval} day(s)"
+        if clear_interval:
+            detail += " | review interval cleared (default)"
         log_action("compliance.assign", entity_type="control",
                    entity_id=changed[0].id if len(changed) == 1 else None,
-                   entity_name=refs,
-                   detail=f"{len(changed)} control(s) → {user.username if user else 'unassigned'}")
-        if user and user.id != current_user.id and user.email:
-            _notify_assignee(user, changed)
+                   entity_name=refs, detail=detail)
+        if newly_assigned and user.id != current_user.id and user.email:
+            _notify_assignee(user, newly_assigned)
 
     return jsonify(ok=True, changed=[c.id for c in changed],
-                   assignee={"id": user.id, "username": user.username} if user else None)
+                   assignee={"id": user.id, "username": user.username} if user else None,
+                   due_date=due_date.strftime("%Y-%m-%d") if (user and due_date) else None,
+                   review_interval_days=None if clear_interval else interval,
+                   cleared={"due_date": bool(clear_due), "review_interval": bool(clear_interval)})
+
+
+def _as_utc(dt):
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _parse_due_date(raw):
+    """Optional YYYY-MM-DD, today (app timezone) or later. Returns
+    (aware UTC-midnight datetime | None, error | None)."""
+    if raw in (None, ""):
+        return None, None
+    if not isinstance(raw, str):
+        return None, "Due date must be a date (YYYY-MM-DD)."
+    try:
+        d = datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None, "Due date must be a date (YYYY-MM-DD)."
+    if d < app_today():
+        return None, "Due date can't be in the past."
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc), None
+
+
+def _parse_review_interval(raw):
+    """Optional whole number of days, MIN_REVIEW_DAYS..MAX_REVIEW_DAYS."""
+    if raw in (None, ""):
+        return None, None
+    if isinstance(raw, bool):
+        return None, "Review interval must be a whole number of days."
+    if isinstance(raw, str):
+        txt = raw.strip()
+        # isdigit() alone accepts "²" etc., which int() then rejects.
+        if not (txt.isascii() and txt.isdecimal()) or len(txt) > 6:
+            return None, "Review interval must be a whole number of days."
+        raw = int(txt)
+    if not isinstance(raw, int):
+        return None, "Review interval must be a whole number of days."
+    if not MIN_REVIEW_DAYS <= raw <= MAX_REVIEW_DAYS:
+        return None, f"Review interval must be between {MIN_REVIEW_DAYS} and {MAX_REVIEW_DAYS} days."
+    return raw, None
+
+
+def _review_filter_arg():
+    """?review=overdue|due_soon, anything else = no filter ("")."""
+    v = request.args.get("review", "")
+    return v if v in ("overdue", "due_soon") else ""
 
 
 def _notify_assignee(user, controls):
@@ -411,9 +560,13 @@ def _notify_assignee(user, controls):
     by = current_user.username
     lines = [f"{by} assigned you {len(controls)} compliance control(s) in PWNBroker:", ""]
     for c in controls[:50]:
-        lines.append(f"  {c.framework.short_name or c.framework.name}  {c.control_id}  {c.title}")
+        due = f"  (due {c.due_date:%Y-%m-%d})" if c.due_date else ""
+        lines.append(f"  {c.framework.short_name or c.framework.name}  {c.control_id}  {c.title}{due}")
     if len(controls) > 50:
         lines.append(f"  …and {len(controls) - 50} more")
+    due_dates = {c.due_date.strftime("%Y-%m-%d") for c in controls if c.due_date}
+    if len(due_dates) == 1:
+        lines += ["", f"Please assess {'it' if len(controls) == 1 else 'them'} by {due_dates.pop()}."]
     lines += ["", "See GRC → Compliance → My controls."]
     subject = (f"[PWNBroker] Compliance control assigned: {controls[0].control_id} {controls[0].title}"
                if len(controls) == 1 else f"[PWNBroker] {len(controls)} compliance controls assigned to you")
@@ -433,9 +586,12 @@ def _notify_assignee(user, controls):
 @login_required
 def assess_control(control_id):
     ctrl   = ComplianceControl.query.get_or_404(control_id)
+    if not can_assess(ctrl, current_user):
+        return jsonify(ok=False, error=ASSESS_DENIED_MSG), 403
     status = request.form.get("status", "not_assessed")
+    if status not in ControlAssessment.STATUSES:
+        return jsonify(ok=False, error="Invalid assessment status."), 400
     notes  = request.form.get("notes", "").strip()
-    evidence = request.form.get("evidence", "").strip()
 
     a = ctrl.assessment
     if not a:
@@ -443,15 +599,26 @@ def assess_control(control_id):
         db.session.add(a)
     a.status      = status
     a.notes       = notes
-    a.evidence    = evidence
+    # The framework page's autosave sends only status + notes; only
+    # overwrite evidence when the request carries it, or every save blanks it.
+    if "evidence" in request.form:
+        a.evidence = request.form.get("evidence", "").strip()
     a.assessed_by = current_user.id
     a.assessed_at = datetime.now(timezone.utc)
+    a.next_review = next_review_for(ctrl, a.assessed_at)
     db.session.commit()
     from ...audit import log_action
     log_action("compliance.assess", entity_type="control", entity_id=ctrl.id,
                entity_name=ctrl.control_id,
                detail=f"{ctrl.title[:60]} → {status}")
-    return jsonify(ok=True, status=status)
+    st = review_state(ctrl)
+    # Dates as the page renders them: next_review in the app timezone,
+    # date-only kinds as their stored calendar date.
+    return jsonify(ok=True, status=status,
+                   next_review=format_review_day(a.next_review, KIND_NEXT_REVIEW),
+                   review_state=({"state": st["state"], "kind": st["kind"],
+                                  "date": format_review_day(st), "reason": st["reason"],
+                                  "days": st["days"]} if st else None))
 
 
 # ── Policies ──────────────────────────────────────────────────────────────────
@@ -465,9 +632,13 @@ def policies():
     if status_f:
         q = q.filter_by(status=status_f)
     all_policies = q.order_by(Policy.title).all()
+    review_f = _review_filter_arg()
+    if review_f:
+        all_policies = filter_by_review(all_policies, review_f)
     users = User.query.order_by(User.username).all()
     return render_template("grc/policies.html",
-                           policies=all_policies, status_filter=status_f, users=users)
+                           policies=all_policies, status_filter=status_f, users=users,
+                           review_filter=review_f)
 
 
 @grc_bp.route("/policies/create", methods=["POST"])
@@ -807,12 +978,24 @@ def evidence_list():
 
 @grc_bp.route("/evidence/upload", methods=["POST"])
 @login_required
-@admin_required
 def evidence_upload():
     control_id   = request.form.get("control_id",   type=int)
     framework_id = request.form.get("framework_id", type=int)
     policy_id    = request.form.get("policy_id",    type=int)
     description  = request.form.get("description",  "").strip()
+
+    # Control evidence: owner or admin (amendment A1). The evidence then
+    # belongs to the control only, so an owner can't also attach it to a
+    # framework or policy. Framework/policy evidence stays admin-only.
+    if control_id:
+        ctrl = db.session.get(ComplianceControl, control_id)
+        if ctrl is None:
+            return jsonify(ok=False, error="Control not found."), 404
+        if not can_assess(ctrl, current_user):
+            return jsonify(ok=False, error=ASSESS_DENIED_MSG), 403
+        framework_id = policy_id = None
+    elif not current_user.is_admin:
+        return jsonify(ok=False, error="Admin privileges required."), 403
     f = request.files.get("file")
 
     if not f or not f.filename:
