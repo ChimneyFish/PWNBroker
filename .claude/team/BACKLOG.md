@@ -34,5 +34,5 @@ The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#
 ## Rejected
 
 ## In build (2026-12-08)
-- **#2 Amendment A1**: Linda PASS. Committed `d100f6e` on `feat/02-grc-due-dates`. Awaiting the user's OK to merge.
-- **#2b Vuln ticket due date picked on assign, editable later**: Linda PASS; lows B1–B3, X1 and the disabled-user session fixed by the lead. Committed `37ab3ee` on `feat/02b-ticket-due-dates`. Awaiting the user's OK to merge.
+- **#2 Amendment A1**: Linda PASS. Committed `d100f6e` on `feat/02-grc-due-dates`. Merged into main 2026-12-08 (1133 tests pass).
+- **#2b Vuln ticket due date picked on assign, editable later**: Linda PASS; lows B1–B3, X1 and the disabled-user session fixed by the lead. Committed `37ab3ee` on `feat/02b-ticket-due-dates`. Merged into main 2026-12-08 (1133 tests pass).
