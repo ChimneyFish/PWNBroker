@@ -16,6 +16,7 @@ from ...grc.review_status import (review_state, review_counts, filter_by_review,
                                   next_review_for, app_today, format_review_day,
                                   KIND_NEXT_REVIEW,
                                   MIN_REVIEW_DAYS, MAX_REVIEW_DAYS)
+from ...grc.access import can_assess, ASSESS_DENIED_MSG
 from ..decorators import admin_required
 
 _ALLOWED_EXTS = {
@@ -585,6 +586,8 @@ def _notify_assignee(user, controls):
 @login_required
 def assess_control(control_id):
     ctrl   = ComplianceControl.query.get_or_404(control_id)
+    if not can_assess(ctrl, current_user):
+        return jsonify(ok=False, error=ASSESS_DENIED_MSG), 403
     status = request.form.get("status", "not_assessed")
     if status not in ControlAssessment.STATUSES:
         return jsonify(ok=False, error="Invalid assessment status."), 400
@@ -975,12 +978,24 @@ def evidence_list():
 
 @grc_bp.route("/evidence/upload", methods=["POST"])
 @login_required
-@admin_required
 def evidence_upload():
     control_id   = request.form.get("control_id",   type=int)
     framework_id = request.form.get("framework_id", type=int)
     policy_id    = request.form.get("policy_id",    type=int)
     description  = request.form.get("description",  "").strip()
+
+    # Control evidence: owner or admin (amendment A1). The evidence then
+    # belongs to the control only, so an owner can't also attach it to a
+    # framework or policy. Framework/policy evidence stays admin-only.
+    if control_id:
+        ctrl = db.session.get(ComplianceControl, control_id)
+        if ctrl is None:
+            return jsonify(ok=False, error="Control not found."), 404
+        if not can_assess(ctrl, current_user):
+            return jsonify(ok=False, error=ASSESS_DENIED_MSG), 403
+        framework_id = policy_id = None
+    elif not current_user.is_admin:
+        return jsonify(ok=False, error="Admin privileges required."), 403
     f = request.files.get("file")
 
     if not f or not f.filename:

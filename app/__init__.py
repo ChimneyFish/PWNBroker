@@ -97,6 +97,9 @@ def create_app(config_class=Config):
     from .grc.review_status import review_state as _review_state
     app.jinja_env.globals["review_state"] = _review_state
 
+    from .grc.access import can_assess as _can_assess
+    app.jinja_env.globals["can_assess"] = _can_assess
+
     @app.template_global("now")
     def _now():
         from datetime import datetime, timezone
