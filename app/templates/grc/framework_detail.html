@@ -425,9 +425,13 @@ function _setupClear(box, wrap, input, show) {
 clearDue?.addEventListener('change', () => { dueInput.disabled = clearDue.checked; if (clearDue.checked) dueInput.value = ''; });
 clearInterval?.addEventListener('change', () => { intervalInput.disabled = clearInterval.checked; if (clearInterval.checked) intervalInput.value = ''; });
 
+// The server-rendered min is "today" in the app timezone; the browser's own
+// date can lag behind it. Use whichever is later (a stale page moves forward).
+const _serverToday = dueInput?.min || '';
 function _todayLocal() {
   const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const browser = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return _serverToday > browser ? _serverToday : browser;
 }
 
 function openAssignModal(pending, title, summary, due, interval) {
@@ -436,13 +440,18 @@ function openAssignModal(pending, title, summary, due, interval) {
   document.getElementById('assign-modal-title').textContent = title;
   document.getElementById('assign-modal-summary').textContent = summary;
   document.getElementById('assign-confirm-label').textContent = pending.mode === 'schedule' ? 'Save' : 'Assign';
-  // Server min is the app-timezone date; don't let a stale page allow yesterday.
-  if (!dueInput.min || dueInput.min < _todayLocal()) dueInput.min = _todayLocal();
+  // The current date/cadence carry over (e.g. to a new owner) and are shown
+  // so they can be edited on the spot. An unchanged date is never re-sent, so
+  // an already-overdue date carries over as is; a new one must be today or later.
+  pending.origDue = due || '';
+  pending.origInterval = interval || '';
+  const today = _todayLocal();
+  dueInput.min = (pending.origDue && pending.origDue < today) ? pending.origDue : today;
   dueInput.value = due || '';
   intervalInput.value = interval || '';
-  const sched = pending.mode === 'schedule';
-  _setupClear(clearDue, 'assign-clear-due-wrap', dueInput, sched && !!due);
-  _setupClear(clearInterval, 'assign-clear-interval-wrap', intervalInput, sched && !!interval);
+  const canClear = pending.mode === 'schedule' || pending.mode === 'row';
+  _setupClear(clearDue, 'assign-clear-due-wrap', dueInput, canClear && !!due);
+  _setupClear(clearInterval, 'assign-clear-interval-wrap', intervalInput, canClear && !!interval);
   assignErr.textContent = '';
   [dueInput, intervalInput].forEach(i => _markInvalid(i, false));
   assignModal.show();
@@ -461,13 +470,16 @@ function _validateAssignFields() {
   if (clearDue?.checked) extra.clear_due_date = true;
   if (clearInterval?.checked) extra.clear_review_interval = true;
   const due = dueInput.disabled ? '' : dueInput.value.trim();
-  if (due) {
+  const origDue = _pendingAssign?.origDue || '';
+  if (due && due === origDue) {
+    // Unchanged: carries over as is (no resend, so an overdue date is kept).
+  } else if (due) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) { err = 'Enter a valid due date.'; _markInvalid(dueInput, true); }
-    else if (dueInput.min && due < dueInput.min) { err = 'The due date must be today or later.'; _markInvalid(dueInput, true); }
+    else if (due < _todayLocal()) { err = 'The due date must be today or later.'; _markInvalid(dueInput, true); }
     else extra.due_date = due;
   }
   const iv = intervalInput.disabled ? '' : intervalInput.value.trim();
-  if (iv) {
+  if (iv && iv !== String(_pendingAssign?.origInterval || '')) {
     const n = Number(iv);
     if (!Number.isInteger(n) || n < 1 || n > 1095) {
       err = err || 'Review interval must be a whole number of days from 1 to 1095.';
@@ -533,8 +545,10 @@ document.querySelectorAll('.owner-select').forEach(sel => {
     }
     sel.value = sel.dataset.prev;   // only takes effect once the modal is confirmed
     const ref = document.querySelector(`#ctrl-row-${sel.dataset.ctrl} td`)?.textContent.trim() || 'control';
+    const cur = document.querySelector(`.schedule-btn[data-ctrl="${sel.dataset.ctrl}"]`);
     openAssignModal({mode: 'row', ids: [+sel.dataset.ctrl], userId, onlyUnassigned: false, sel},
-                    'Assign control', `${ref} → ${name}`);
+                    'Assign control', `${ref} → ${name}`,
+                    cur?.dataset.due, cur?.dataset.interval);
   });
 });
 
