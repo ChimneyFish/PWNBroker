@@ -22,11 +22,17 @@ The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#
 ## In Dev
 
 ## In QA
+- **#2 Control due dates and GRC review cadence**: Linda PASS (2 QA rounds, 1029 passed). Committed on branch `feat/02-grc-due-dates`; awaiting the user's OK to merge into main.
 
 ## Done
 - **#1 Ticket sync on scan completion** (2026-12-08). Spec 01. Baloo + Frank, verified by Linda through two QA rounds (L1–L7 and L3a fixed). Suite 854 passed. L6 (a pending-pass failure is reported to the runner) accepted as is.
 - **Bug-fix round 1** (2026-12-08). Built by Baloo, verified by Linda, suite 727 passed / 0 failed, uncommitted pending the user. Fixed: A auto-assess counts; B quick-scan treats re-detections as present; C patched tickets reopen on re-detection; D/E tests isolated from the real log and encryption key; F quick-scan only closes findings it can see (origin, port range, host up); F-1 multi-port; C-1 audit accuracy; user decision: in_progress tickets are closed by hand only (rescan adds verified/still-present/ruled-out notes); R-1 sync no longer closes in_progress tickets.
   - Follow-ups: disabled-button tooltip on the 'Authorize in Microsoft' button (settings) has the same pointer-events issue Frank solved in the sync partial; pre-existing nav overlapping the header at 768px.
+  - Risk 'Edit' button on /grc/risks is an `alert('coming soon')` stub (pre-existing).
   - Earlier follow-ups: U-1 'Rescan verified' badge/filter on /vulns/tickets (Frank, awaiting the user); test coverage gaps from Linda's baseline.
 
 ## Rejected
+
+## In build (2026-12-08)
+- **#2 Amendment A1**: Linda PASS. Committed `d100f6e` on `feat/02-grc-due-dates`. Awaiting the user's OK to merge.
+- **#2b Vuln ticket due date picked on assign, editable later**: Linda PASS; lows B1–B3, X1 and the disabled-user session fixed by the lead. Committed `37ab3ee` on `feat/02b-ticket-due-dates`. Awaiting the user's OK to merge.

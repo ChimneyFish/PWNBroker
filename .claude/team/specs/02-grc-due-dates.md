@@ -72,3 +72,10 @@ Register `review_state` as a Jinja global.
 5. The compliance report PDF contains the Overdue reviews section with the correct rows.
 6. Non-admins can't assign or set due dates (403). The existing assignment behaviour, the owner email, and owner deletion setting `assigned_to` to null all still work.
 7. The pages render in the light theme with readable badges, and there are no console errors. The full suite passes.
+
+## Amendment A1 (2026-12-08, user decision): only the owner and admins can assess
+- `POST /grc/compliance/assess/<id>`: allowed only if `current_user.is_admin` or `current_user.id == ctrl.assigned_to`. Anyone else gets 403 with JSON `{"ok": false, "error": "Only the control's owner or an admin can assess this control."}`, and nothing is written. An unassigned control can be assessed by admins only.
+- The same rule applies to every other route that writes a control's assessment or attaches evidence to a control (check `/grc/evidence/upload` when `control_id` is given). Policy and framework evidence are unchanged.
+- Auto-assess (scheduler / system) is not affected.
+- UI (`framework_detail.html`, and My controls if it has assess controls): for controls the user can't assess, the status select and notes are shown read-only (disabled `<select>` with a `title` tooltip "Only the owner or an admin can assess this control"), never a fake-disabled control that still fires the autosave. Expose a Jinja helper or a per-row flag `can_assess` from the backend so the template doesn't duplicate the rule.
+- Tests: owner → 200; admin → 200; other non-admin → 403 and the assessment row unchanged; non-admin on an unassigned control → 403; evidence upload on a control follows the same rule. Update any existing tests that assessed as a non-owner.

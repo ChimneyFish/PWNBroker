@@ -36,3 +36,4 @@
 4. QA always runs the **full** suite, not only the new tests, and verifies every acceptance criterion.
 5. A feature is **Done** only after a QA PASS, or a PASS WITH ISSUES that the user accepted.
 6. Tests run from the scratch venv `/tmp/claude-1000/pwnb-venv`. The repo `venv/` is broken.
+7. Each feature is built in its own git worktree under `/home/jackmehoff/PWNBroker-worktrees/<nn-name>`, on branch `feat/<nn-name>` cut from main. The lead merges it into main after QA passes and the user approves. The gitignored `scripts/build/tailwindcss` binary must be symlinked into a worktree for CSS rebuilds.
