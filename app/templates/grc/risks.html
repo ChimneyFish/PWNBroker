@@ -14,6 +14,7 @@
 {% endblock %}
 
 {% block content %}
+{% from "grc/_review_badge.html" import review_badge %}
 
 <!-- Filter bar -->
 <div class="form-card mb-6">
@@ -29,6 +30,14 @@
        class="btn btn-sm {% if category_filter == cat %}btn-primary{% else %}btn-outline-secondary{% endif %}">
       {{ cat | title }}
     </a>
+    {% endfor %}
+  </div>
+  {% set rv = review_filter if review_filter is defined else '' %}
+  <div class="flex flex-wrap gap-2 items-center mt-3" id="review-filter">
+    <span class="text-muted small font-semibold me-2">REVIEW</span>
+    {% for key, label in [('', 'Any'), ('overdue', 'Overdue'), ('due_soon', 'Due soon')] %}
+    <a href="{{ url_for('grc.risks', status=status_filter or None, category=category_filter or None, review=key or None) }}"
+       class="btn btn-sm {% if rv == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
     {% endfor %}
   </div>
 </div>
@@ -98,10 +107,7 @@
         </td>
         <td class="small text-muted">{{ r.owner.username if r.owner else '—' }}</td>
         <td class="small text-muted">
-          {% if r.target_date %}
-          {% set today = namespace() %}
-          {{ r.target_date | localdt('%Y-%m-%d') }}
-          {% else %}—{% endif %}
+          {{ review_badge(r, ok_label='Target', empty=(r.target_date.strftime('%Y-%m-%d') if r.target_date else '—')) }}
         </td>
         <td class="small text-muted font-monospace">
           {{ r.asset.ip_address if r.asset else '—' }}

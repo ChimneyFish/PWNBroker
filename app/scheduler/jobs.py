@@ -144,6 +144,61 @@ def register_jobs(app):
         days=7,
         replace_existing=True,
     )
+    # GRC owner digest — daily 07:00 in the app timezone (Settings → Time;
+    # re-pinned by reschedule_grc_digest() when that changes). License-gated
+    # like the other outbound notification jobs; GRC_DIGEST_ENABLED is checked
+    # at run time so the job stays registered either way.
+    scheduler.add_job(
+        id=GRC_DIGEST_JOB_ID,
+        func=licensed_job(app, _run_grc_owner_digest),
+        args=[app],
+        trigger=_grc_digest_trigger(app),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+
+
+GRC_DIGEST_JOB_ID = "grc_owner_digest"
+GRC_DIGEST_HOUR = 7
+
+
+def _app_tz_name(app):
+    from zoneinfo import ZoneInfo
+    name = "UTC"
+    try:
+        with app.app_context():
+            from ..models import TimeConfig
+            cfg = TimeConfig.query.first()
+            name = (cfg.timezone if cfg else None) or "UTC"
+        ZoneInfo(name)
+    except Exception:
+        name = "UTC"
+    return name
+
+
+def _grc_digest_trigger(app):
+    from zoneinfo import ZoneInfo
+    from apscheduler.triggers.cron import CronTrigger
+    return CronTrigger(hour=GRC_DIGEST_HOUR, minute=0, timezone=ZoneInfo(_app_tz_name(app)))
+
+
+def reschedule_grc_digest(app):
+    """Re-pin the digest to 07:00 in the (possibly changed) app timezone.
+    Best effort: a missing job or scheduler error is logged, never raised."""
+    try:
+        if scheduler.get_job(GRC_DIGEST_JOB_ID) is not None:
+            scheduler.reschedule_job(GRC_DIGEST_JOB_ID, trigger=_grc_digest_trigger(app))
+    except Exception as e:
+        app.logger.warning("Could not reschedule %s: %s", GRC_DIGEST_JOB_ID, e)
+
+
+def _run_grc_owner_digest(app):
+    from ..grc.digest import run_grc_owner_digest
+    try:
+        run_grc_owner_digest(app)
+    except Exception as e:
+        app.logger.error(f"GRC owner digest failed: {e}")
 
 
 def _run_cve_mirror_sync(app):

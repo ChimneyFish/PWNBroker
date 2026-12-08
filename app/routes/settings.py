@@ -5,7 +5,7 @@ import ssl
 import subprocess
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, available_timezones
-from flask import Blueprint, render_template, redirect, url_for, flash, request, send_file
+from flask import Blueprint, render_template, redirect, url_for, flash, request, send_file, current_app
 from flask_login import login_required, current_user
 from ..models import (EmailConfig, User, CloudConfig, AtlassianConfig, ThreatConfig, TimeConfig,
                       SSOConfig, O365Config, BloodHoundConfig, MonitoredMailbox)
@@ -179,6 +179,9 @@ def index():
             time_cfg.updated_at = datetime.now(timezone.utc)
             db.session.add(time_cfg)
             db.session.commit()
+            # Daily jobs pinned to a local time follow the new timezone.
+            from ..scheduler.jobs import reschedule_grc_digest
+            reschedule_grc_digest(current_app._get_current_object())
 
             if ntp_warn:
                 flash(f"Timezone saved. NTP server could not be applied: {ntp_warn}", "warning")
@@ -832,8 +835,10 @@ def user_delete(user_id):
     # SQLite only honours ON DELETE SET NULL with foreign_keys enabled, so
     # release this user's compliance controls explicitly.
     from ..models import ComplianceControl
-    ComplianceControl.query.filter_by(assigned_to=u.id).update({"assigned_to": None},
-                                                               synchronize_session=False)
+    # Same as unassigning: no owner, so no owner deadline either.
+    ComplianceControl.query.filter_by(assigned_to=u.id).update(
+        {"assigned_to": None, "assigned_at": None, "due_date": None},
+        synchronize_session=False)
     ComplianceControl.query.filter_by(assigned_by=u.id).update({"assigned_by": None},
                                                                synchronize_session=False)
     db.session.delete(u)

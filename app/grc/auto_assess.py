@@ -34,6 +34,7 @@ def run_auto_assess(app=None):
     _app = app or _get_app()
     with _app.app_context():
         from ..extensions import db
+        from .review_status import next_review_for
         from ..models import (
             Asset, VulnTicket, IOCRecord, ScheduledScan, Policy,
             User, ComplianceControl, ControlAssessment,
@@ -64,6 +65,10 @@ def run_auto_assess(app=None):
                 a.notes       = notes
                 a.assessed_at = now
                 a.assessed_by = None  # null = auto
+                # Keeps the review cadence moving, but an auto row is never
+                # "manual", so it can't satisfy an owner's due date
+                # (grc/review_status.due_date_satisfied).
+                a.next_review = next_review_for(ctrl, now)
                 updated += 1
 
         db.session.commit()

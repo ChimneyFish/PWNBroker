@@ -1352,6 +1352,14 @@ async function testAllKeys() {
       body: JSON.stringify(liveKeys),
     });
     const data = await res.json();
+    if (!res.ok || data.ok === false) {
+      status.textContent = data.error || 'Test failed.';
+      keyFields.forEach(f => {
+        const pill = document.getElementById(`pill-${f.replace('_api_key','')}`);
+        if (pill && liveKeys[f]) pill.innerHTML = PILL_HTML.not_set;
+      });
+      return;
+    }
 
     Object.entries(data).forEach(([svc, {status: st, detail}]) => {
       const pill = document.getElementById(`pill-${svc}`);

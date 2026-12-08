@@ -1210,6 +1210,11 @@ class ComplianceControl(db.Model):
                              nullable=True, index=True)
     assigned_by  = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     assigned_at  = db.Column(db.DateTime)
+    # Deadline for the owner to assess it (met by a manual assessment made
+    # since assigned_at), and how often it must be re-reviewed; null interval
+    # = config GRC_DEFAULT_REVIEW_DAYS. See app/grc/review_status.py.
+    due_date     = db.Column(db.DateTime)
+    review_interval_days = db.Column(db.Integer)
     assessment   = db.relationship("ControlAssessment", uselist=False,
                                    backref="control", cascade="all, delete-orphan")
     assignee     = db.relationship("User", foreign_keys=[assigned_to])
@@ -1222,13 +1227,13 @@ class ControlAssessment(db.Model):
     control_id  = db.Column(db.Integer, db.ForeignKey("compliance_controls.id",
                                                        ondelete="CASCADE"),
                             nullable=False, unique=True)
-    status      = db.Column(db.String(20), default="not_assessed")
-    # compliant | partial | non_compliant | not_applicable | not_assessed
+    STATUSES = ("compliant", "partial", "non_compliant", "not_applicable", "not_assessed")
+    status      = db.Column(db.String(20), default="not_assessed")   # one of STATUSES
     evidence    = db.Column(db.Text)
     notes       = db.Column(db.Text)
     assessed_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     assessed_at = db.Column(db.DateTime)
-    next_review = db.Column(db.DateTime)
+    next_review = db.Column(db.DateTime)   # assessed_at + control review interval
 
     assessor = db.relationship("User", foreign_keys=[assessed_by])
 

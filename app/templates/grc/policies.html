@@ -17,6 +17,7 @@
 {% endblock %}
 
 {% block content %}
+{% from "grc/_review_badge.html" import review_badge %}
 
 <!-- Status filter -->
 <div class="form-card mb-6">
@@ -27,6 +28,14 @@
     {% for s, label, color in [('active','Active','success'),('draft','Draft','secondary'),('under_review','Under Review','warning'),('retired','Retired','secondary')] %}
     <a href="{{ url_for('grc.policies') }}?status={{ s }}"
        class="btn btn-sm {% if status_filter == s %}btn-{{ color }}{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+  {% set rv = review_filter if review_filter is defined else '' %}
+  <div class="flex flex-wrap gap-2 items-center mt-3" id="review-filter">
+    <span class="text-muted small font-semibold me-2">REVIEW</span>
+    {% for key, label in [('', 'Any'), ('overdue', 'Overdue'), ('due_soon', 'Due soon')] %}
+    <a href="{{ url_for('grc.policies', status=status_filter or None, review=key or None) }}"
+       class="btn btn-sm {% if rv == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
     {% endfor %}
   </div>
 </div>
@@ -81,18 +90,14 @@
         </td>
         <td class="small text-muted">{{ p.owner.username if p.owner else '—' }}</td>
         <td class="small text-muted">
-          {% if p.review_date %}
-          <span {% if (p.review_date | localdt('%Y-%m-%d')) < (now() | localdt('%Y-%m-%d')) %}class="text-danger"{% endif %}>
-            {{ p.review_date | localdt('%Y-%m-%d') }}
-          </span>
-          {% else %}—{% endif %}
+          {{ review_badge(p, ok_label='Review', empty=(p.review_date.strftime('%Y-%m-%d') if p.review_date else '—')) }}
         </td>
         <td class="small text-muted">{{ p.approver.username if p.approver else '—' }}</td>
         {% if current_user.is_admin %}
         <td>
           <div class="flex gap-1">
             <button class="btn btn-sm btn-outline-secondary py-0 px-2"
-                    onclick='openEdit({{ p.id }}, {{ p.title | tojson }}, {{ p.category | tojson }}, {{ p.status | tojson }}, {{ p.version | tojson }}, {{ p.owner_id | tojson }}, {{ (p.review_date | localdt("%Y-%m-%d") if p.review_date else "") | tojson }})'
+                    onclick='openEdit({{ p.id }}, {{ p.title | tojson }}, {{ p.category | tojson }}, {{ p.status | tojson }}, {{ p.version | tojson }}, {{ p.owner_id | tojson }}, {{ (p.review_date.strftime("%Y-%m-%d") if p.review_date else "") | tojson }})'
                     title="Edit">
               <i class="bi bi-pencil"></i>
             </button>
