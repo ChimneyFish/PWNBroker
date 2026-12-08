@@ -1,0 +1,208 @@
+// Vuln ticket edit modal (vulns/tickets.html + vulns/device.html), spec 02b.
+// Markup: templates/vulns/_ticket_edit_modal.html and the row cells in
+// templates/vulns/_ticket_cells.html, which this file re-renders after a save.
+// Everything that comes from the server or the DOM goes through escHtml().
+(function () {
+  const modalEl = document.getElementById('editModal');
+  if (!modalEl) return;
+  const modal = new bootstrap.Modal(modalEl);
+  const $ = id => document.getElementById(id);
+  const statusEl = $('edit-status'), assigneeEl = $('edit-assignee'), notesEl = $('edit-notes');
+  const dueEl = $('edit-due'), resetBtn = $('edit-due-reset'), hintEl = $('edit-due-hint');
+  const reqEl = $('edit-due-required'), errEl = $('edit-error'), saveBtn = $('edit-save');
+  const shortSla = modalEl.dataset.slaStyle === 'short';
+
+  let cur = null;        // the ticket being edited (from the button's data-*)
+  let resetDue = false;  // "Reset to SLA" was clicked and not overridden since
+
+  function showError(msg) {
+    errEl.textContent = msg;   // textContent: server error text is never HTML
+    errEl.style.display = 'block';
+  }
+  function clearError() { errEl.style.display = 'none'; errEl.textContent = ''; }
+
+  function toggleJustification() {
+    const isAccept = statusEl.value === 'accepted_risk';
+    $('edit-notes-hint').style.display = isAccept ? 'block' : 'none';
+    $('edit-notes-label').textContent = isAccept ? 'Risk Acceptance Justification' : 'Add Note';
+    notesEl.placeholder = isAccept ? 'Why is this risk acceptable? (required)'
+                                   : 'Optional note (prepended with timestamp)';
+  }
+
+  // Assigning to a (different) user makes the due date required for this save.
+  function assigning() { return !!cur && assigneeEl.value !== '' && assigneeEl.value !== cur.assignee; }
+
+  function syncDueRequired() {
+    const req = assigning();
+    dueEl.required = req;
+    dueEl.classList.toggle('field-attention', req);
+    reqEl.style.display = req ? '' : 'none';
+  }
+
+  function renderDueHint() {
+    const sla = cur.slaDue;
+    let hint;
+    if (resetDue) hint = sla ? `Will reset to the SLA default (${sla}) on save.` : 'Will reset to the SLA default on save.';
+    else if (assigning()) hint = 'Pick the due date for this assignment' + (sla ? ` (SLA default: ${sla}).` : '.');
+    else if (cur.source === 'manual') hint = 'Set manually' + (sla ? ` (SLA default: ${sla}).` : '.');
+    else hint = sla ? `SLA default: ${sla}` : 'No SLA default for this ticket.';
+    hintEl.textContent = hint;
+    resetBtn.textContent = sla ? `Reset to SLA (${sla})` : 'Reset to SLA';
+    resetBtn.style.display = (cur.source === 'manual' && !resetDue) ? '' : 'none';
+  }
+
+  function openFromButton(btn) {
+    const d = btn.dataset;
+    cur = {
+      btn, id: d.ticketId, status: d.status, assignee: d.assignee || '',
+      due: d.due || '', source: d.dueSource || 'sla', slaDue: d.slaDue || '',
+      slaDays: d.slaDays || '', fixed: d.dueFixed === '1',
+    };
+    resetDue = false;
+    statusEl.value = cur.status;
+    assigneeEl.value = cur.assignee;
+    notesEl.value = '';
+    dueEl.value = cur.due;
+    clearError();
+    toggleJustification();
+    syncDueRequired();
+    renderDueHint();
+    modal.show();
+  }
+
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('.ticket-edit-btn');
+    if (btn) openFromButton(btn);
+  });
+  statusEl.addEventListener('change', toggleJustification);
+  assigneeEl.addEventListener('change', () => {
+    syncDueRequired();
+    renderDueHint();
+    if (assigning()) {
+      // Prefilled with the current (or SLA) date, so accepting it is zero typing.
+      if (!dueEl.value && cur.slaDue) dueEl.value = cur.slaDue;
+      dueEl.focus();
+    }
+  });
+  dueEl.addEventListener('input', () => { resetDue = false; clearError(); renderDueHint(); });
+  resetBtn.addEventListener('click', () => {
+    resetDue = true;
+    dueEl.value = cur.slaDue;
+    clearError();
+    renderDueHint();
+  });
+  saveBtn.addEventListener('click', saveEdit);
+
+  async function saveEdit() {
+    if (!cur) return;
+    clearError();
+    const status = statusEl.value;
+    const notesVal = notesEl.value.trim();
+    const due = dueEl.value;
+    const dueChanged = !resetDue && due !== cur.due;
+    // A date picked at assignment is the assigner's choice: always send it so
+    // it is recorded as manual, even when it equals the SLA prefill.
+    const sendDue = !resetDue && (dueChanged || assigning());
+
+    if (status === 'accepted_risk' && !notesVal && cur.status !== 'accepted_risk') {
+      showError('A justification is required to accept this risk.');
+      return;
+    }
+    if (assigning() && !due) {
+      showError('Pick a due date for this assignment.');
+      dueEl.focus();
+      return;
+    }
+    if (dueChanged && !due) {
+      showError('Pick a due date, or use "Reset to SLA".');
+      dueEl.focus();
+      return;
+    }
+    if (sendDue && dueEl.min && due < dueEl.min) {
+      showError('The due date must be today or later.');
+      dueEl.focus();
+      return;
+    }
+
+    const fd = new FormData();
+    fd.append('status', status);
+    fd.append('assigned_to', assigneeEl.value);
+    fd.append('notes', notesVal);
+    if (resetDue) fd.append('reset_due_date', '1');
+    else if (sendDue) fd.append('due_date', due);
+
+    saveBtn.disabled = true;
+    let res, data;
+    try {
+      res = await fetch(`/vulns/tickets/${encodeURIComponent(cur.id)}/update`, {method: 'POST', body: fd});
+      try { data = await res.json(); } catch (_) { data = {ok: false, error: `Save failed (HTTP ${res.status}).`}; }
+    } catch (_) {
+      data = {ok: false, error: 'Network error, nothing was saved.'};
+    } finally {
+      saveBtn.disabled = false;
+    }
+    if (!data.ok) { showError(data.error || 'Failed to save.'); return; }
+
+    // A status change moves the row between filters and changes the GRC risk
+    // badge and the stat cards: reload. Otherwise patch the row in place.
+    if (data.status !== cur.status || data.due_date === undefined) { location.reload(); return; }
+    updateRow(data, sendDue);
+    modal.hide();
+  }
+
+  function slaBadge(data) {
+    const ss = data.sla_status, days = escHtml(cur.slaDays);
+    if (ss === 'overdue')  return `<span class="badge bg-danger">${shortSla ? '' : 'Breached '}+${escHtml(data.days_overdue)}d</span>`;
+    if (ss === 'due_soon') return '<span class="badge bg-warning text-dark">Due Soon</span>';
+    if (ss === 'resolved') return '<span class="badge bg-success">Met</span>';
+    if (ss === 'on_track' || shortSla) return `<span class="badge bg-secondary">${days}d${shortSla ? '' : ' SLA'}</span>`;
+    return '<span class="text-muted">—</span>';
+  }
+
+  function updateRow(data, dueSent) {
+    const id = cur.id;
+    const row = $(`row-${id}`);
+    if (row) {
+      row.style.borderLeft = data.sla_status === 'overdue' ? '3px solid var(--critical)'
+                           : data.sla_status === 'due_soon' ? '3px solid #b45309' : '';
+    }
+    const slaCell = $(`sla-${id}`);
+    if (slaCell) slaCell.innerHTML = slaBadge(data);
+
+    const dueCell = $(`due-${id}`);
+    if (dueCell && !cur.fixed) {
+      if (!data.due_date) {
+        dueCell.textContent = '—';
+      } else {
+        const color = data.sla_status === 'overdue' ? 'color:#c62828;font-weight:600'
+                    : data.sla_status === 'due_soon' ? 'color:#b45309;font-weight:600' : '';
+        let setBy = '';
+        if (data.due_date_source === 'manual') {
+          if (data.due_date_set_by !== undefined) {
+            // Server is authoritative: username + local "YYYY-MM-DD HH:MM".
+            const title = data.due_date_set_at ? `Set ${escHtml(data.due_date_set_at)}` : 'Set manually';
+            setBy = `<div class="due-set-by" style="font-size:0.65rem;color:#64748b" title="${title}">set by ${escHtml(data.due_date_set_by || 'unknown')}</div>`;
+          } else {
+            // Fallback for responses without the setter fields.
+            const prev = dueCell.querySelector('.due-set-by');
+            setBy = (!dueSent && prev) ? prev.outerHTML
+              : `<div class="due-set-by" style="font-size:0.65rem;color:#64748b" title="Set just now">set by ${escHtml(modalEl.dataset.currentUser)}</div>`;
+          }
+        }
+        dueCell.innerHTML = `<span class="due-date"${color ? ` style="${color}"` : ''}>${escHtml(data.due_date)}</span>${setBy}`;
+      }
+    }
+    const assigneeCell = $(`assignee-${id}`);
+    if (assigneeCell) {
+      assigneeCell.textContent = assigneeEl.value ? assigneeEl.options[assigneeEl.selectedIndex].text : '—';
+    }
+    const daysCell = $(`days-${id}`);
+    if (daysCell && data.days_open !== undefined) daysCell.textContent = `${data.days_open}d`;
+
+    // Keep the button's prefill in step so reopening the modal isn't stale.
+    const d = cur.btn.dataset;
+    d.assignee = assigneeEl.value;
+    d.due = data.due_date || '';
+    d.dueSource = data.due_date_source || 'sla';
+  }
+})();

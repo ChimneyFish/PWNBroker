@@ -589,6 +589,11 @@ body {
   border-color: var(--accent) !important;
   box-shadow: 0 0 0 3px var(--accent-glow) !important;
 }
+/* A field that just became required (e.g. ticket due date once an assignee is picked). */
+.form-control.field-attention {
+  border-color: #ef7318 !important;
+  box-shadow: 0 0 0 3px rgba(239,115,24,0.18) !important;
+}
 .form-label { font-size: 0.78rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.07em; }
 
 /* ── Buttons ─────────────────────────────────────────────────────────────── */

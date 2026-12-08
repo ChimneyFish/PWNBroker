@@ -61,6 +61,29 @@ def _note(t, text):
 _PROOF_RANK = {"unconfirmed": 1, "installed": 2, "confirmed": 3}
 
 
+# Due dates (spec 02b). A due date a person picked (due_date_source ==
+# "manual") is never recomputed by automation: every SLA recompute goes
+# through _recompute_sla_due. Only a reopen of a closed ticket (a new
+# remediation cycle) resets it, via _reopen_due. Feature #4 (configurable
+# SLA) must keep routing its recomputes through _recompute_sla_due so manual
+# dates keep winning.
+
+def _recompute_sla_due(t, opened, sla):
+    """Set the SLA due date unless a person set this ticket's date."""
+    if t.due_date_source != "manual":
+        t.due_date = opened + timedelta(days=sla)
+
+
+def _reopen_due(t, now, sla):
+    """Closed ticket reopened: new cycle, so back to the SLA date. A manual
+    date is cleared and noted."""
+    was_manual = t.due_date_source == "manual"
+    t.opened_at, t.sla_days = now, sla
+    t.reset_due_date_to_sla()
+    if was_manual:
+        _note(t, "Due date reset to SLA on reopen")
+
+
 def _apply_newer_evidence(t, r, now):
     """A later scan re-tested a vuln that already has a ticket. Proof moves
     the ticket: confirmed → open, ruled out → not_exploitable. Tickets someone
@@ -77,7 +100,8 @@ def _apply_newer_evidence(t, r, now):
             return False
         sla = _SLA_DAYS.get(r.severity, 90)
         t.status, t.scan_result_id = "open", r.id
-        t.sla_days, t.due_date = sla, (t.opened_at or now) + timedelta(days=sla)
+        t.sla_days = sla
+        _recompute_sla_due(t, t.opened_at or now, sla)
         return True
     new = _proof_status(r)
     why = ("a scan confirmed this is exploitable on the live service"
@@ -85,8 +109,13 @@ def _apply_newer_evidence(t, r, now):
            "the host's installed package is the vulnerable version with no vendor fix")
     if new == "open" and t.status in ("unverified", "not_exploitable"):
         sla = _SLA_DAYS.get(r.severity, 90)
+        if t.status == "not_exploitable":
+            _reopen_due(t, now, sla)   # closed ticket reopened: new cycle
+        else:
+            # Legacy "unverified" was never closed: keep a manual date.
+            t.opened_at, t.sla_days = now, sla
+            _recompute_sla_due(t, now, sla)
         t.status, t.scan_result_id = "open", r.id
-        t.opened_at, t.sla_days, t.due_date = now, sla, now + timedelta(days=sla)
         t.patched_at = None
         _note(t, f"Reopened: {why}.")
         return True
@@ -151,7 +180,7 @@ def _reopen_if_redetected(t, r, now):
             return False
     sla = _SLA_DAYS.get(r.severity, 90)
     t.status, t.scan_result_id = "open", r.id
-    t.opened_at, t.sla_days, t.due_date = now, sla, now + timedelta(days=sla)
+    _reopen_due(t, now, sla)
     t.patched_at = None
     ts = now.strftime("%Y-%m-%d %H:%M")
     t.notes = f"[{ts} auto] Re-detected in scan #{r.scan_id}\n{t.notes or ''}".strip()

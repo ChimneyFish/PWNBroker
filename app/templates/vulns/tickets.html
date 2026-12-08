@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "vulns/_verification.html" as vb %}
+{% import "vulns/_ticket_cells.html" as tc %}
 {% block title %}Vuln Tickets — PwnBroker{% endblock %}
 {% block page_title %}Vulnerability Tickets{% endblock %}
 
@@ -133,39 +134,13 @@
           </a>
           {% endif %}
         </td>
-        <td>
-          {% set ss = t.sla_status %}
-          {% if ss == 'overdue' %}
-          <span class="badge bg-danger">Breached +{{ t.days_overdue }}d</span>
-          {% elif ss == 'due_soon' %}
-          <span class="badge bg-warning text-dark">Due Soon</span>
-          {% elif ss == 'resolved' %}
-          <span class="badge bg-success">Met</span>
-          {% elif ss == 'on_track' %}
-          <span class="badge bg-secondary">{{ t.sla_days }}d SLA</span>
-          {% else %}
-          <span class="text-muted">—</span>
-          {% endif %}
-        </td>
-        <td class="small text-muted">
-          {% if t.is_unproven %}—
-          {% elif t.status == 'patched' and t.patched_at %}
-            <span class="text-success">{{ t.patched_at | localdt('%Y-%m-%d') }}</span>
-          {% elif t.due_date %}
-            {{ t.due_date | localdt('%Y-%m-%d') }}
-          {% else %}—{% endif %}
-        </td>
+        {{ tc.sla_cell(t) }}
+        {{ tc.due_cell(t) }}
         <td class="small text-muted" id="days-{{ t.id }}">{{ t.days_open }}d</td>
-        <td class="small text-muted">
-          {{ t.assignee.username if t.assignee else '—' }}
-        </td>
+        <td class="small text-muted" id="assignee-{{ t.id }}">{{ t.assignee.username if t.assignee else '—' }}</td>
         <td>
           {% if current_user.is_admin %}
-          <button class="btn btn-sm btn-outline-secondary py-0 px-2"
-                  onclick="openEdit({{ t.id }}, {{ (t.status)|tojson|forceescape }}, {{ (t.assigned_to or '')|tojson|forceescape }}, {{ (t.notes or '')|tojson|forceescape }})"
-                  title="Edit ticket">
-            <i class="bi bi-pencil"></i>
-          </button>
+          {{ tc.edit_button(t, title='Edit ticket') }}
           {% endif %}
         </td>
       </tr>
@@ -177,109 +152,13 @@
 
 <!-- Edit modal -->
 {% if current_user.is_admin %}
-<div class="modal fade" id="editModal" tabindex="-1">
-  <div class="modal-dialog">
-    <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
-      <div class="modal-header" style="border-color:var(--border-color)">
-        <h6 class="modal-title">Update Ticket</h6>
-        <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
-      </div>
-      <div class="modal-body">
-        <div class="mb-4">
-          <label class="form-label small text-muted">Status</label>
-          <select id="edit-status" class="form-select form-select-sm" onchange="toggleJustification()" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
-            <option value="open">Open</option>
-            <option value="in_progress">In Progress</option>
-            <option value="patched">Patched</option>
-            <option value="accepted_risk">Accepted Risk</option>
-            <option value="false_positive">False Positive</option>
-            <option value="not_exploitable">Not Exploitable</option>
-          </select>
-        </div>
-        <div class="mb-4">
-          <label class="form-label small text-muted">Assign To</label>
-          <select id="edit-assignee" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
-            <option value="">Unassigned</option>
-            {% for u in users %}
-            <option value="{{ u.id }}">{{ u.username }}</option>
-            {% endfor %}
-          </select>
-        </div>
-        <div class="mb-4">
-          <label class="form-label small text-muted" id="edit-notes-label">Add Note</label>
-          <div class="text-muted mb-1" id="edit-notes-hint" style="font-size:0.7rem;display:none">
-            Required to accept this risk — saved to GRC Acceptable Risk as the justification.
-          </div>
-          <textarea id="edit-notes" class="form-control form-control-sm" rows="3"
-                    style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)"
-                    placeholder="Optional note (prepended with timestamp)"></textarea>
-        </div>
-        <div id="edit-error" class="text-danger small" style="display:none"></div>
-      </div>
-      <div class="modal-footer" style="border-color:var(--border-color)">
-        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-primary btn-sm" onclick="saveEdit()">Save</button>
-      </div>
-    </div>
-  </div>
-</div>
+{% include "vulns/_ticket_edit_modal.html" %}
 {% endif %}
 
 {% endblock %}
 
 {% block scripts %}
 {% if current_user.is_admin %}
-<script>
-let _editId = null;
-const modal = new bootstrap.Modal(document.getElementById('editModal'));
-
-function toggleJustification() {
-  const isAccept = document.getElementById('edit-status').value === 'accepted_risk';
-  document.getElementById('edit-notes-hint').style.display = isAccept ? 'block' : 'none';
-  document.getElementById('edit-notes-label').textContent   = isAccept ? 'Risk Acceptance Justification' : 'Add Note';
-  document.getElementById('edit-notes').placeholder = isAccept
-    ? 'Why is this risk acceptable? (required)'
-    : 'Optional note (prepended with timestamp)';
-}
-
-function openEdit(id, status, assignee, notes) {
-  _editId = id;
-  document.getElementById('edit-status').value  = status;
-  document.getElementById('edit-assignee').value = assignee;
-  document.getElementById('edit-notes').value    = '';
-  document.getElementById('edit-error').style.display = 'none';
-  toggleJustification();
-  modal.show();
-}
-
-async function saveEdit() {
-  const status   = document.getElementById('edit-status').value;
-  const notesVal = document.getElementById('edit-notes').value.trim();
-  const errEl    = document.getElementById('edit-error');
-  errEl.style.display = 'none';
-
-  if (status === 'accepted_risk' && !notesVal) {
-    errEl.textContent = 'A justification is required to accept this risk.';
-    errEl.style.display = 'block';
-    return;
-  }
-
-  const fd = new FormData();
-  fd.append('status',      status);
-  fd.append('assigned_to', document.getElementById('edit-assignee').value);
-  fd.append('notes',       notesVal);
-
-  const res  = await fetch(`/vulns/tickets/${_editId}/update`, {method:'POST', body:fd});
-  const data = await res.json();
-  if (!data.ok) {
-    errEl.textContent = data.error || 'Failed to save.';
-    errEl.style.display = 'block';
-    return;
-  }
-
-  // Reload so the GRC risk-entry badge and SLA counts stay in sync with the server.
-  location.reload();
-}
-</script>
+<script src="{{ url_for('static', filename='js/ticket_edit.js') }}"></script>
 {% endif %}
 {% endblock %}

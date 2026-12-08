@@ -768,6 +768,13 @@ class VulnTicket(db.Model):
     # to "open" at startup.)
     sla_days       = db.Column(db.Integer)
     due_date       = db.Column(db.DateTime)
+    # Who decided due_date (spec 02b): "manual" when a person picked it in the
+    # ticket modal; NULL / "sla" when it's the severity SLA. Automation never
+    # overwrites a manual date except when a closed ticket reopens (new cycle).
+    due_date_source = db.Column(db.String(10))
+    due_date_set_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"),
+                                nullable=True)
+    due_date_set_at = db.Column(db.DateTime)
     opened_at      = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
     patched_at     = db.Column(db.DateTime)
     assigned_to    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
@@ -780,6 +787,27 @@ class VulnTicket(db.Model):
                                   backref=db.backref("vuln_tickets", lazy="dynamic",
                                                      cascade="all, delete-orphan"))
     assignee    = db.relationship("User", foreign_keys=[assigned_to])
+    due_date_setter = db.relationship("User", foreign_keys=[due_date_set_by])
+
+    @property
+    def has_manual_due_date(self):
+        return self.due_date_source == "manual"
+
+    @property
+    def sla_due_date(self):
+        """The severity-SLA due date: opened_at + sla_days (the severity's
+        default SLA if the ticket has none). None without opened_at."""
+        if not self.opened_at:
+            return None
+        days = self.sla_days or _SLA_DAYS.get(self.severity, 90)
+        return self.opened_at + timedelta(days=days)
+
+    def reset_due_date_to_sla(self):
+        """Back to the SLA date; forget who set a manual one."""
+        self.due_date        = self.sla_due_date
+        self.due_date_source = "sla"
+        self.due_date_set_by = None
+        self.due_date_set_at = None
 
     @property
     def is_resolved(self):
