@@ -19,6 +19,9 @@ Deferred idea: cross-framework control mapping (L effort, needs licensed mapping
 ## Approved
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
+## In build (2026-12-09)
+- **#6 Remediation metrics**: spec `specs/06-remediation-metrics.md` approved 2026-12-09. Branch `feat/06-remediation-metrics`.
+
 ## Done (2026-12-09, #5)
 - **#5 Time-boxed risk acceptance** (2026-12-09). Spec `specs/05-risk-acceptance-expiry.md`. Includes the risk Edit modal (replaces the `alert('coming soon')` stub). Linda PASS with no blocking bugs; the lows were fixed by the lead. Suite 1505 passed. Committed `eceddfe` on `feat/05-risk-acceptance`. Merged into main 2026-12-09 (1505 tests pass).
 
