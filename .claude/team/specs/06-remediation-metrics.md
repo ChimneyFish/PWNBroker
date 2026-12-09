@@ -96,3 +96,7 @@ Same query args. One row per `VulnRemediation` in the window: ticket id, title, 
 ## Decisions (user, 2026-12-09)
 - MTTR and adherence count `patched` only.
 - The PDF adherence threshold is a fixed 80% (a module constant, `ADHERENCE_WARN_PCT = 80`).
+- (2026-12-09, after build) **No minimum sample.** Remove `LOW_SAMPLE_N` and the "low sample" chip. Show every figure with its count n next to it. The PDF 80% recommendation fires for any severity with at least one closure that had a due date (`adherence_n >= 1`).
+- (2026-12-09) The dashboard card not auto-refreshing is accepted: the numbers only change when a scan runs or a ticket closes.
+- (2026-12-09, after QA) **Fix history survives deletion.** Deleting a target or ticket keeps its VulnRemediation rows: the FKs become SET NULL, and the title is snapshotted on the row.
+- (2026-12-09, after QA) **The assignee can't change the due date.** The ticket's assignee, admins included, can't pick a due date or reset it to SLA. Assigning yourself while picking a date counts as the same thing. The server returns 403 and the modal disables the field. Posting back the unchanged date is a no-op.
