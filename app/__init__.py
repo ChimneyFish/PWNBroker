@@ -102,25 +102,34 @@ def create_app(config_class=Config):
     from .grc.access import can_assess as _can_assess
     app.jinja_env.globals["can_assess"] = _can_assess
 
+    # Spec 05: time-boxed risk acceptance.
+    from .grc.risk_acceptance import can_renew as _can_renew, accept_limits as _accept_limits
+    app.jinja_env.globals["can_renew"] = _can_renew
+
+    @app.context_processor
+    def _risk_accept_limits():
+        # Date-picker default / limit for every acceptance form (risk
+        # register, ticket modal on the tickets and device pages).
+        default_days, max_days = _accept_limits()
+        return {"risk_accept_default_days": default_days,
+                "risk_accept_max_days": max_days}
+
     @app.template_global("now")
     def _now():
         from datetime import datetime, timezone
         return datetime.now(timezone.utc)
 
+    from .local_dates import install_tz_cache_invalidation, app_tz as _cached_tz
+    install_tz_cache_invalidation()
+
     @app.template_filter("localdt")
     def _localdt(dt, fmt="%b %d %H:%M"):
-        """Convert a UTC datetime to the configured app timezone for display."""
+        """Convert a UTC datetime to the configured app timezone for display.
+        The timezone is cached per request (app/local_dates.app_tz)."""
         from datetime import timezone as _utc
-        from zoneinfo import ZoneInfo
         if dt is None:
             return "—"
-        from .models import TimeConfig
-        cfg = TimeConfig.query.first()
-        tz_name = (cfg.timezone if cfg else None) or "UTC"
-        try:
-            tz = ZoneInfo(tz_name)
-        except Exception:
-            tz = ZoneInfo("UTC")
+        tz = _cached_tz()
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=_utc.utc)
         return dt.astimezone(tz).strftime(fmt)
@@ -445,6 +454,15 @@ def _migrate_columns(app):
         ],
         "risk_entries": [
             ("vuln_ticket_id", "INTEGER"),
+            # Spec 05 (time-boxed acceptance). No backfill: risks accepted
+            # before the upgrade keep status "accepted" with no expiry
+            # ("No expiry set") and are never expired by the upgrade.
+            ("acceptance_expires_at", "DATETIME"),
+            ("accepted_at",           "DATETIME"),
+            ("accepted_by",           "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+            ("acceptance_renewals",   "INTEGER NOT NULL DEFAULT 0"),
+            ("acceptance_expired_at", "DATETIME"),
+            ("acceptance_lapse",      "TEXT"),
         ],
         "scheduled_scans": [
             ("asset_group_id", "INTEGER"),
@@ -626,6 +644,9 @@ def _migrate_indexes(app):
     indexes = [
         ("ix_paloalto_threat_logs_created_at", "paloalto_threat_logs", "created_at"),
         ("ix_compliance_controls_assigned_to", "compliance_controls", "assigned_to"),
+        # The hourly risk_acceptance_expiry job filters on these two.
+        ("ix_risk_entries_status", "risk_entries", "status"),
+        ("ix_risk_entries_acceptance_expires_at", "risk_entries", "acceptance_expires_at"),
     ]
     with db.engine.connect() as conn:
         for index_name, table, column in indexes:

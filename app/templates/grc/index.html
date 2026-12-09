@@ -97,7 +97,7 @@
     {% set rs = review_summary.get(key) or {} %}
     {% set n_over = rs.get('overdue', 0) or 0 %}
     {% set n_soon = rs.get('due_soon', 0) or 0 %}
-    <div class="col-md-4">
+    <div class="col-md-6 col-xl-3">
       <div class="flex items-center justify-between rounded px-4 py-2 review-summary-{{ key }}"
            style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
         <span class="small font-semibold"><i class="bi {{ icon }} me-2 text-muted"></i>{{ label }}</span>
@@ -110,6 +110,24 @@
       </div>
     </div>
     {% endfor %}
+    {#- Spec 05: risk acceptances ending within 14 days / lapsed in the last 30. -#}
+    {% set ac = acceptance_counts if (acceptance_counts is defined and acceptance_counts) else {} %}
+    {% set n_exp = ac.get('expiring', 0) or 0 %}
+    {% set n_lapsed = ac.get('expired', 0) or 0 %}
+    <div class="col-md-6 col-xl-3">
+      <div class="flex items-center justify-between rounded px-4 py-2 review-summary-acceptances"
+           style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+        <span class="small font-semibold"><i class="bi bi-journal-check me-2 text-muted"></i>Acceptances</span>
+        <span class="flex gap-3 small">
+          <a href="{{ url_for('grc.risks', status='all', acceptance='expired') }}" class="no-underline acceptance-count-expired"
+             title="Risk acceptances that lapsed in the last 30 days (reopened)"
+             style="color:{{ '#c62828' if n_lapsed else '#64748b' }}"><span class="font-semibold">{{ n_lapsed }}</span> expired</a>
+          <a href="{{ url_for('grc.risks', status='all', acceptance='expiring') }}" class="no-underline acceptance-count-expiring"
+             title="Risk acceptances expiring within 14 days"
+             style="color:{{ '#b45309' if n_exp else '#64748b' }}"><span class="font-semibold">{{ n_exp }}</span> expiring</a>
+        </span>
+      </div>
+    </div>
   </div>
 </div>
 {% endif %}

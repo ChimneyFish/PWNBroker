@@ -157,8 +157,24 @@ def register_jobs(app):
         coalesce=True,
         replace_existing=True,
     )
+    # Time-boxed risk acceptance (spec 05): reopen lapsed acceptances and
+    # their accepted_risk tickets. Hourly, first run a minute after startup.
+    # License-gated like the other GRC jobs. Under TESTING the scheduler never
+    # starts, so tests call run_risk_acceptance_expiry() directly.
+    scheduler.add_job(
+        id=RISK_ACCEPTANCE_JOB_ID,
+        func=licensed_job(app, _run_risk_acceptance_expiry),
+        args=[app],
+        trigger="interval",
+        hours=1,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
 
 
+RISK_ACCEPTANCE_JOB_ID = "risk_acceptance_expiry"
 GRC_DIGEST_JOB_ID = "grc_owner_digest"
 GRC_DIGEST_HOUR = 7
 
@@ -199,6 +215,22 @@ def _run_grc_owner_digest(app):
         run_grc_owner_digest(app)
     except Exception as e:
         app.logger.error(f"GRC owner digest failed: {e}")
+
+
+def run_risk_acceptance_expiry(app, now=None):
+    """The job body, callable directly (tests, manual runs)."""
+    with app.app_context():
+        from ..grc.risk_acceptance import expire_acceptances
+        return expire_acceptances(now)
+
+
+def _run_risk_acceptance_expiry(app):
+    try:
+        run_risk_acceptance_expiry(app)
+    except Exception as e:
+        with app.app_context():
+            db.session.rollback()
+        app.logger.error(f"Risk acceptance expiry job failed: {e}")
 
 
 def _run_cve_mirror_sync(app):

@@ -53,7 +53,12 @@ def test_valid_statuses_accepted(app, admin_client, tk, status):
 
 def test_accepted_risk_still_needs_justification(app, admin_client, tk):
     assert _post(admin_client, tk["id"], status="accepted_risk").status_code == 400
-    r = _post(admin_client, tk["id"], status="accepted_risk", notes="business reason")
+    # Spec 05: acceptance is time-boxed, so an expiry is required too.
+    from datetime import date, timedelta
+    assert _post(admin_client, tk["id"], status="accepted_risk",
+                 notes="business reason").status_code == 400
+    r = _post(admin_client, tk["id"], status="accepted_risk", notes="business reason",
+              acceptance_expires=(date.today() + timedelta(days=30)).isoformat())
     assert r.status_code == 200 and _ticket(app, tk["id"]).status == "accepted_risk"
 
 

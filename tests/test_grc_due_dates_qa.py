@@ -293,12 +293,15 @@ def test_qa_risk_overdue_then_closed_via_route(app, admin_client):
         db.session.commit()
         rid = r.id
         assert review_state(r)["state"] == "overdue"
-    for status in ("accepted", "closed"):
+    # Spec 05: accepted -> the acceptance expiry kind (none set here), so the
+    # overdue target date no longer shows; closed -> nothing.
+    for status, expected in (("accepted", ("no_expiry", "acceptance_expiry")), ("closed", None)):
         with app.app_context():
             r = db.session.get(RiskEntry, rid)
             r.status = status
             db.session.commit()
-            assert review_state(db.session.get(RiskEntry, rid)) is None
+            st = review_state(db.session.get(RiskEntry, rid))
+            assert ((st["state"], st["kind"]) if st else None) == expected
 
 
 # ── filter counts == review_summary ──────────────────────────────────────────

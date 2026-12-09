@@ -1291,7 +1291,7 @@ class RiskEntry(db.Model):
     # technical | operational | compliance | strategic | financial
     likelihood           = db.Column(db.Integer, default=3)   # 1-5
     impact               = db.Column(db.Integer, default=3)   # 1-5
-    status               = db.Column(db.String(20), default="open")
+    status               = db.Column(db.String(20), default="open", index=True)
     # open | in_treatment | mitigated | accepted | transferred | closed
     owner_id             = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     asset_id             = db.Column(db.Integer, db.ForeignKey("assets.id", ondelete="SET NULL"), nullable=True)
@@ -1305,8 +1305,24 @@ class RiskEntry(db.Model):
     closed_at            = db.Column(db.DateTime)
     created_by           = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     created_at           = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    # Time-boxed acceptance (spec 05; app/grc/risk_acceptance.py). Only set
+    # while status == "accepted": the end of the picked day in the app
+    # timezone, as UTC. NULL on an accepted risk = "No expiry set" (risks
+    # accepted before the upgrade).
+    acceptance_expires_at = db.Column(db.DateTime, index=True)
+    accepted_at           = db.Column(db.DateTime)
+    accepted_by           = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"),
+                                      nullable=True)
+    acceptance_renewals   = db.Column(db.Integer, default=0, server_default="0", nullable=False)
+    # When the expiry job reopened it (cleared again on re-acceptance).
+    acceptance_expired_at = db.Column(db.DateTime)
+    # Internal: JSON written by the expiry job, {"expires": iso, "ticket":
+    # {linked ticket's SLA fields before the reopen}}, so a renewal can name
+    # the lapsed date and restore the ticket's state as it was at acceptance.
+    acceptance_lapse      = db.Column(db.Text)
 
     owner       = db.relationship("User", foreign_keys=[owner_id])
+    accepter    = db.relationship("User", foreign_keys=[accepted_by])
     asset       = db.relationship("Asset", foreign_keys=[asset_id])
     vuln_ticket = db.relationship("VulnTicket", foreign_keys=[vuln_ticket_id],
                                   backref=db.backref("risk_entry", uselist=False))

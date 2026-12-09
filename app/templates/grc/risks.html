@@ -14,7 +14,16 @@
 {% endblock %}
 
 {% block content %}
-{% from "grc/_review_badge.html" import review_badge %}
+{% from "grc/_review_badge.html" import review_badge, acceptance_badge %}
+{#- Date-picker limits for acceptance expiry (spec 05). today is the app-timezone
+    day; static/js/risks.js adds the default / max days to it. -#}
+{% set acc_today = now() | localdt('%Y-%m-%d') %}
+{% set acc_default_days = risk_accept_default_days if risk_accept_default_days is defined else 90 %}
+{% set acc_max_days = risk_accept_max_days if risk_accept_max_days is defined else 365 %}
+<div id="risk-accept-cfg" hidden
+     data-today="{{ acc_today }}"
+     data-default-days="{{ acc_default_days }}"
+     data-max-days="{{ acc_max_days }}"></div>
 
 <!-- Filter bar -->
 <div class="form-card mb-6">
@@ -38,6 +47,23 @@
     {% for key, label in [('', 'Any'), ('overdue', 'Overdue'), ('due_soon', 'Due soon')] %}
     <a href="{{ url_for('grc.risks', status=status_filter or None, category=category_filter or None, review=key or None) }}"
        class="btn btn-sm {% if rv == key %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+  {#- Acceptance filter (spec 05). The chips send status=all so the status
+      filter can't hide expired (now open) or expiring (accepted) risks. -#}
+  {% set af = acceptance_filter if (acceptance_filter is defined and acceptance_filter) else '' %}
+  {% set ac = acceptance_counts if (acceptance_counts is defined and acceptance_counts) else {} %}
+  <div class="flex flex-wrap gap-2 items-center mt-3" id="acceptance-filter">
+    <span class="text-muted small font-semibold me-2">ACCEPTANCE</span>
+    <a href="{{ url_for('grc.risks', status=status_filter or None, category=category_filter or None) }}"
+       class="btn btn-sm {% if not af %}btn-primary{% else %}btn-outline-secondary{% endif %}">Any</a>
+    {% for key, label, title in [
+        ('expiring', 'Expiring', 'Accepted risks whose acceptance ends within 14 days'),
+        ('expired', 'Expired', 'Acceptances that lapsed in the last 30 days and were reopened'),
+        ('no_expiry', 'No expiry set', 'Accepted risks without an expiry date')] %}
+    <a href="{{ url_for('grc.risks', status='all', category=category_filter or None, acceptance=key) }}"
+       class="btn btn-sm acceptance-chip-{{ key }} {% if af == key %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+       title="{{ title }}">{{ label }}{% if ac.get(key) is not none %} ({{ ac.get(key) }}){% endif %}</a>
     {% endfor %}
   </div>
 </div>
@@ -64,7 +90,7 @@
         <th>Owner</th>
         <th>Target Date</th>
         <th>Asset</th>
-        {% if current_user.is_admin %}<th style="width:80px"></th>{% endif %}
+        <th style="width:110px"></th>
       </tr>
     </thead>
     <tbody>
@@ -104,6 +130,7 @@
           <span class="badge-status status-{{ r.status }}" id="rstatus-{{ r.id }}">
             {{ r.status | replace('_',' ') | upper }}
           </span>
+          <div class="mt-1" id="racceptance-{{ r.id }}">{{ acceptance_badge(r) }}</div>
         </td>
         <td class="small text-muted">{{ r.owner.username if r.owner else '—' }}</td>
         <td class="small text-muted">
@@ -112,24 +139,51 @@
         <td class="small text-muted font-monospace">
           {{ r.asset.ip_address if r.asset else '—' }}
         </td>
-        {% if current_user.is_admin %}
+        {% set _expired_at = r.acceptance_expired_at if r.acceptance_expired_at is defined else none %}
+        {% set _renewable = r.status == 'accepted' or (_expired_at and r.status == 'open') %}
+        {% set _exp = r.acceptance_expires_at if r.acceptance_expires_at is defined else none %}
         <td>
           <div class="flex gap-1">
-            <button class="btn btn-sm btn-outline-secondary py-0 px-2"
-                    onclick="openEdit({{ r.id }})"
-                    title="Edit">
+            {% if _renewable and can_renew is defined and can_renew(r) %}
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 risk-renew-btn"
+                    data-risk-id="{{ r.id }}"
+                    data-title="{{ r.title }}"
+                    data-expires="{{ _exp | localdt('%Y-%m-%d') if _exp else '' }}"
+                    data-expired="{{ '1' if r.status != 'accepted' else '' }}"
+                    title="Renew acceptance" aria-label="Renew acceptance for risk #{{ r.id }}">
+              <i class="bi bi-arrow-repeat"></i>
+            </button>
+            {% endif %}
+            {% if current_user.is_admin %}
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 risk-edit-btn"
+                    data-risk-id="{{ r.id }}"
+                    data-title="{{ r.title }}"
+                    data-description="{{ r.description or '' }}"
+                    data-category="{{ r.category or 'technical' }}"
+                    data-status="{{ r.status }}"
+                    data-likelihood="{{ r.likelihood or 3 }}"
+                    data-impact="{{ r.impact or 3 }}"
+                    data-residual-likelihood="{{ r.residual_likelihood or '' }}"
+                    data-residual-impact="{{ r.residual_impact or '' }}"
+                    data-owner="{{ r.owner_id or '' }}"
+                    data-asset="{{ r.asset_id or '' }}"
+                    data-mitigation="{{ r.mitigation_plan or '' }}"
+                    data-target-date="{{ r.target_date.strftime('%Y-%m-%d') if r.target_date else '' }}"
+                    data-expires="{{ _exp | localdt('%Y-%m-%d') if _exp else '' }}"
+                    data-from-vuln="{{ '1' if r.vuln_ticket_id else '' }}"
+                    title="Edit" aria-label="Edit risk #{{ r.id }}">
               <i class="bi bi-pencil"></i>
             </button>
             <form method="POST" action="{{ url_for('grc.delete_risk', risk_id=r.id) }}"
                   onsubmit="return confirm('Delete this risk?')">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button class="btn btn-sm btn-outline-danger py-0 px-2" title="Delete">
                 <i class="bi bi-trash"></i>
               </button>
             </form>
+            {% endif %}
           </div>
         </td>
-        {% endif %}
       </tr>
       {% endfor %}
     </tbody>
@@ -165,7 +219,6 @@
                 <div class="col-md-6">
                   <label class="form-label small text-muted">Asset <span class="text-danger">*</span></label>
                   <select id="vr-asset" class="form-select form-select-sm" required
-                          onchange="loadOpenVulns()"
                           style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
                     <option value="">Select an asset…</option>
                     {% for a in assets %}
@@ -195,6 +248,13 @@
                   <label class="form-label small text-muted">Target / Review Date</label>
                   <input type="date" name="target_date" class="form-control form-control-sm"
                          style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+                </div>
+                <div class="col-md-6">
+                  <label class="form-label small text-muted" for="vr-expires">Acceptance expires <span style="color:#c62828">*</span></label>
+                  <input type="date" name="acceptance_expires" id="vr-expires" required
+                         class="form-control form-control-sm acceptance-expires-input"
+                         style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+                  <div class="text-muted mt-1 acceptance-expires-hint" style="font-size:0.7rem"></div>
                 </div>
                 <div class="col-12">
                   <label class="form-label small text-muted">Justification <span class="text-danger">*</span></label>
@@ -237,7 +297,7 @@
                 </div>
                 <div class="col-md-6">
                   <label class="form-label small text-muted">Status</label>
-                  <select name="status" class="form-select form-select-sm"
+                  <select name="status" id="cr-status" class="form-select form-select-sm"
                           style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
                     <option value="open">Open</option>
                     <option value="in_treatment">In Treatment</option>
@@ -247,18 +307,25 @@
                     <option value="closed">Closed</option>
                   </select>
                 </div>
+                <div class="col-md-6" id="cr-expires-wrap" style="display:none">
+                  <label class="form-label small text-muted" for="cr-expires">Acceptance expires <span style="color:#c62828">*</span></label>
+                  <input type="date" name="acceptance_expires" id="cr-expires" disabled
+                         class="form-control form-control-sm acceptance-expires-input"
+                         style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+                  <div class="text-muted mt-1 acceptance-expires-hint" style="font-size:0.7rem"></div>
+                </div>
                 <div class="col-md-6">
                   <label class="form-label small text-muted">Likelihood (1–5)</label>
-                  <input type="range" name="likelihood" min="1" max="5" value="3"
-                         class="form-range" oninput="updateScore()">
+                  <input type="range" name="likelihood" id="cr-likelihood" min="1" max="5" value="3"
+                         class="form-range">
                   <div class="flex justify-between" style="font-size:0.65rem;color:var(--text-muted)">
                     <span>Rare</span><span>Unlikely</span><span>Possible</span><span>Likely</span><span>Almost Certain</span>
                   </div>
                 </div>
                 <div class="col-md-6">
                   <label class="form-label small text-muted">Impact (1–5)</label>
-                  <input type="range" name="impact" min="1" max="5" value="3"
-                         class="form-range" oninput="updateScore()">
+                  <input type="range" name="impact" id="cr-impact" min="1" max="5" value="3"
+                         class="form-range">
                   <div class="flex justify-between" style="font-size:0.65rem;color:var(--text-muted)">
                     <span>Negligible</span><span>Minor</span><span>Moderate</span><span>Major</span><span>Catastrophic</span>
                   </div>
@@ -317,64 +384,147 @@
 </div>
 {% endif %}
 
+{# Edit Risk Modal (spec 05, replaces the old alert stub). Behaviour: static/js/risks.js #}
+{% if current_user.is_admin %}
+{% set _lk = [(1,'1 · Rare'),(2,'2 · Unlikely'),(3,'3 · Possible'),(4,'4 · Likely'),(5,'5 · Almost certain')] %}
+{% set _im = [(1,'1 · Negligible'),(2,'2 · Minor'),(3,'3 · Moderate'),(4,'4 · Major'),(5,'5 · Catastrophic')] %}
+<div class="modal fade" id="riskEditModal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
+      <div class="modal-header" style="border-color:var(--border-color)">
+        <h6 class="modal-title"><i class="bi bi-pencil me-2"></i>Edit Risk <span class="text-muted" id="re-heading-id"></span></h6>
+        <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
+      </div>
+      <form id="riskEditForm" novalidate>
+      <div class="modal-body">
+        <div class="row g-3">
+          <div class="col-12">
+            <label class="form-label small text-muted" for="re-title">Title <span style="color:#c62828">*</span></label>
+            <input type="text" name="title" id="re-title" maxlength="200" required class="form-control form-control-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+          </div>
+          <div class="col-md-6">
+            <label class="form-label small text-muted" for="re-category">Category</label>
+            <select name="category" id="re-category" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              {% for c in ['technical','operational','compliance','strategic','financial'] %}<option value="{{ c }}">{{ c | title }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label small text-muted" for="re-status">Status</label>
+            <select name="status" id="re-status" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              {% for v, l in [('open','Open'),('in_treatment','In Treatment'),('mitigated','Mitigated'),('accepted','Accepted'),('transferred','Transferred'),('closed','Closed')] %}<option value="{{ v }}">{{ l }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-6" id="re-expires-wrap" style="display:none">
+            <label class="form-label small text-muted" for="re-expires">Acceptance expires <span style="color:#c62828">*</span></label>
+            <input type="date" name="acceptance_expires" id="re-expires" class="form-control form-control-sm acceptance-expires-input" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+            <div class="text-muted mt-1 acceptance-expires-hint" style="font-size:0.7rem"></div>
+          </div>
+          <div class="col-md-6" id="re-expires-note" style="display:none">
+            <div class="small mt-4" style="color:#64748b">
+              <i class="bi bi-info-circle me-1"></i>To extend an existing acceptance with a justification, use Renew.
+            </div>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small text-muted" for="re-likelihood">Likelihood</label>
+            <select name="likelihood" id="re-likelihood" class="form-select form-select-sm re-score" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              {% for v, l in _lk %}<option value="{{ v }}">{{ l }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small text-muted" for="re-impact">Impact</label>
+            <select name="impact" id="re-impact" class="form-select form-select-sm re-score" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              {% for v, l in _im %}<option value="{{ v }}">{{ l }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small text-muted" for="re-residual-likelihood">Residual likelihood</label>
+            <select name="residual_likelihood" id="re-residual-likelihood" class="form-select form-select-sm re-score" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              <option value="">Not set</option>
+              {% for v, l in _lk %}<option value="{{ v }}">{{ l }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small text-muted" for="re-residual-impact">Residual impact</label>
+            <select name="residual_impact" id="re-residual-impact" class="form-select form-select-sm re-score" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              <option value="">Not set</option>
+              {% for v, l in _im %}<option value="{{ v }}">{{ l }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-12 small" id="re-score-preview" style="color:#64748b"></div>
+          <div class="col-md-6">
+            <label class="form-label small text-muted" for="re-owner">Owner</label>
+            <select name="owner_id" id="re-owner" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              <option value="">Unassigned</option>
+              {% for u in users %}<option value="{{ u.id }}">{{ u.username }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label small text-muted" for="re-target">Target Date</label>
+            <input type="date" name="target_date" id="re-target" class="form-control form-control-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+          </div>
+          <div class="col-md-6">
+            <label class="form-label small text-muted" for="re-asset">Linked Asset</label>
+            <select name="asset_id" id="re-asset" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+              <option value="">None</option>
+              {% for a in assets %}<option value="{{ a.id }}">{{ a.ip_address }}{{ (' — ' + a.hostname) if a.hostname else '' }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-12">
+            <label class="form-label small text-muted" for="re-description" id="re-description-label">Description</label>
+            <textarea name="description" id="re-description" class="form-control form-control-sm" rows="3" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)"></textarea>
+          </div>
+          <div class="col-12">
+            <label class="form-label small text-muted" for="re-mitigation">Mitigation Plan</label>
+            <textarea name="mitigation_plan" id="re-mitigation" class="form-control form-control-sm" rows="2" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)"></textarea>
+          </div>
+        </div>
+        <div id="re-error" class="small mt-3" role="alert" style="display:none;color:#c62828"></div>
+      </div>
+      <div class="modal-footer" style="border-color:var(--border-color)">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="re-save">Save</button>
+      </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{# Renew Acceptance Modal (spec 05). Behaviour: static/js/risks.js #}
+<div class="modal fade" id="riskRenewModal" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
+      <div class="modal-header" style="border-color:var(--border-color)">
+        <h6 class="modal-title"><i class="bi bi-arrow-repeat me-2"></i>Renew Risk Acceptance</h6>
+        <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
+      </div>
+      <form id="riskRenewForm" novalidate>
+      <div class="modal-body">
+        <div class="small font-semibold mb-1" id="rn-title"></div>
+        <div class="small mb-4" id="rn-current" style="color:#64748b"></div>
+        <div class="mb-4">
+          <label class="form-label small text-muted" for="rn-expires">New expiry date <span style="color:#c62828">*</span></label>
+          <input type="date" name="acceptance_expires" id="rn-expires" required class="form-control form-control-sm acceptance-expires-input" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+          <div class="text-muted mt-1 acceptance-expires-hint" style="font-size:0.7rem"></div>
+        </div>
+        <div class="mb-2">
+          <label class="form-label small text-muted" for="rn-justification">Justification <span style="color:#c62828">*</span></label>
+          <textarea name="justification" id="rn-justification" required rows="3" class="form-control form-control-sm"
+                    placeholder="Why is this risk still acceptable? What changed since the last review?" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)"></textarea>
+        </div>
+        <div id="rn-error" class="small" role="alert" style="display:none;color:#c62828"></div>
+      </div>
+      <div class="modal-footer" style="border-color:var(--border-color)">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="rn-save">Renew</button>
+      </div>
+      </form>
+    </div>
+  </div>
+</div>
+
 {% endblock %}
 
 {% block scripts %}
-<script>
-const _LEVELS = {1:'LOW',2:'LOW',3:'LOW',4:'LOW',5:'LOW',6:'MEDIUM',7:'MEDIUM',8:'MEDIUM',9:'MEDIUM',10:'MEDIUM',11:'MEDIUM',12:'HIGH',13:'HIGH',14:'HIGH',15:'HIGH',16:'HIGH',17:'HIGH',18:'HIGH',19:'HIGH',20:'CRITICAL',21:'CRITICAL',22:'CRITICAL',23:'CRITICAL',24:'CRITICAL',25:'CRITICAL'};
-const _COLORS = {LOW:'rgba(22,163,74,0.4)',MEDIUM:'rgba(234,179,8,0.5)',HIGH:'rgba(234,88,12,0.6)',CRITICAL:'rgba(220,38,38,0.7)'};
-const _TEXT   = {LOW:'#15803d',MEDIUM:'#b45309',HIGH:'#c2410c',CRITICAL:'#c62828'};
-
-function updateScore() {
-  const l = parseInt(document.querySelector('[name=likelihood]')?.value || 3);
-  const i = parseInt(document.querySelector('[name=impact]')?.value || 3);
-  const s = l * i;
-  const lvl = _LEVELS[s];
-  const el  = document.getElementById('score-preview');
-  if (el) {
-    el.textContent = `Score: ${s} — ${lvl}`;
-    el.style.background = _COLORS[lvl];
-    el.style.color      = _TEXT[lvl];
-  }
-}
-updateScore();
-
-function openEdit(id) {
-  // Redirect to risks page with edit param (simple approach)
-  alert('Edit risk #' + id + ' — full edit modal coming soon');
-}
-
-async function loadOpenVulns() {
-  const assetId = document.getElementById('vr-asset').value;
-  const vulnSel  = document.getElementById('vr-vuln');
-  const emptyEl  = document.getElementById('vr-empty');
-  emptyEl.style.display = 'none';
-
-  if (!assetId) {
-    vulnSel.innerHTML = '<option value="">Select an asset first…</option>';
-    vulnSel.disabled = true;
-    return;
-  }
-
-  vulnSel.innerHTML = '<option value="">Loading…</option>';
-  vulnSel.disabled = true;
-
-  const res  = await fetch(`/grc/risks/open-vulns?asset_id=${assetId}`);
-  const data = await res.json();
-  if (!data.ok) return;
-
-  if (!data.vulns.length) {
-    vulnSel.innerHTML = '<option value="">No open findings</option>';
-    emptyEl.style.display = 'block';
-    return;
-  }
-
-  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  vulnSel.innerHTML = '<option value="">Select a finding…</option>' + data.vulns.map(v => {
-    const cve = v.cve_id ? ` — ${esc(v.cve_id)}` : '';
-    return `<option value="${v.id}">${esc(v.label)} (${esc(v.severity.toUpperCase())})${cve}</option>`;
-  }).join('');
-  vulnSel.disabled = false;
-}
-</script>
+<script src="{{ url_for('static', filename='js/risks.js') }}"></script>
 {% endblock %}
