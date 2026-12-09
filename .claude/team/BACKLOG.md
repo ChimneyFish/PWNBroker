@@ -19,6 +19,9 @@ Deferred idea: cross-framework control mapping (L effort, needs licensed mapping
 ## Approved
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
+## In QA
+- **#5 Time-boxed risk acceptance** (2026-12-09). Spec `specs/05-risk-acceptance-expiry.md`. Includes the risk Edit modal (replaces the `alert('coming soon')` stub). Linda PASS with no blocking bugs; the lows were fixed by the lead. Suite 1505 passed. Committed `eceddfe` on `feat/05-risk-acceptance`. Awaiting the user's OK to merge.
+
 ## Done (2026-12-08, #3+#4)
 - **#3+#4 Fixed/Resurfaced lifecycle + configurable KEV-aware SLA with asset criticality** (started 2026-12-08). Spec `specs/03-04-lifecycle-sla.md`, branch `feat/03-04-lifecycle-sla`. Includes U-1 (Rescan verified badge/filter). Linda: 3 QA rounds; false-close bugs BUG-1/4/5/6 fixed. Committed `f7bac98` on the branch (1357 tests pass). Merged into main 2026-12-08 (1357 tests pass). Decided: no target scoping needed, one instance per client.
 
