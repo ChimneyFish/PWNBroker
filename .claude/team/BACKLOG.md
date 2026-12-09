@@ -20,6 +20,7 @@ Deferred idea: cross-framework control mapping (L effort, needs licensed mapping
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
 ## In Dev
+- **#3+#4 Fixed/Resurfaced lifecycle + configurable KEV-aware SLA with asset criticality** (started 2026-12-08). Spec `specs/03-04-lifecycle-sla.md`, branch `feat/03-04-lifecycle-sla`. Includes U-1 (Rescan verified badge/filter).
 
 ## Done (2026-12-08)
 - **#2 Control due dates and GRC review cadence**: Linda PASS (2 QA rounds). Merged into main with A1.
