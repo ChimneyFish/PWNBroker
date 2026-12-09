@@ -1,7 +1,9 @@
 """
 Daily GRC owner digest: one plain-text email per user listing the compliance
 controls assigned to them, the policies they own and the risks they own that
-are overdue or due soon (app/grc/review_status.py decides which).
+are overdue or due soon (app/grc/review_status.py decides which), plus
+(spec 05) the risk acceptances they own that expire within 14 days and the
+ones that expired, and were reopened, in the last 24 hours.
 
 Runs as the scheduler job ``grc_owner_digest`` (07:00, app timezone). Users
 with nothing pending, no email address, or a disabled account get nothing.
@@ -26,17 +28,28 @@ def _links(app):
             "grc.framework_detail", framework_id=fw_id, review=state),
         "policy": lambda pid: base + url_for("grc.policy_detail", policy_id=pid),
         "risks": base + url_for("grc.risks", review="overdue"),
+        "acceptances": base + url_for("grc.risks", status="all", acceptance="expiring"),
+        "reopened": base + url_for("grc.risks", status="all", acceptance="expired"),
         "my_controls": base + url_for("grc.compliance"),
     }
 
 
+def _empty_bucket():
+    return {"overdue": [], "due_soon": [], "acceptances": [], "reopened": []}
+
+
 def collect_pending(now=None):
-    """{user_id: {"overdue": [item], "due_soon": [item]}} where item is
-    {"kind": "control"|"policy"|"risk", "obj": obj, "state": review_state}.
-    Must run inside an app context."""
+    """{user_id: {"overdue": [item], "due_soon": [item], "acceptances":
+    [item], "reopened": [risk]}} where item is {"kind": "control"|"policy"
+    |"risk"|"acceptance", "obj": obj, "state": review_state}. "acceptances":
+    accepted risks whose acceptance expires within 14 days (or has passed);
+    "reopened": risks whose acceptance expired in the last 24 hours. Must run
+    inside an app context."""
+    from datetime import timedelta
     from sqlalchemy.orm import selectinload
     from ..models import ComplianceControl, Policy, RiskEntry
-    from .review_status import review_state, RISK_ACTIVE_STATUSES
+    from .review_status import review_state, RISK_ACTIVE_STATUSES, KIND_ACCEPTANCE
+    from .risk_acceptance import DIGEST_REOPENED_HOURS
 
     pending = {}
 
@@ -44,8 +57,10 @@ def collect_pending(now=None):
         st = review_state(obj, now)
         if not st or st["state"] not in ("overdue", "due_soon"):
             return
-        bucket = pending.setdefault(uid, {"overdue": [], "due_soon": []})
-        bucket[st["state"]].append({"kind": kind, "obj": obj, "state": st})
+        bucket = pending.setdefault(uid, _empty_bucket())
+        key = "acceptances" if st["kind"] == KIND_ACCEPTANCE else st["state"]
+        bucket[key].append({"kind": "acceptance" if key == "acceptances" else kind,
+                            "obj": obj, "state": st})
 
     for c in (ComplianceControl.query
               .filter(ComplianceControl.assigned_to.isnot(None))
@@ -57,10 +72,21 @@ def collect_pending(now=None):
     for r in (RiskEntry.query.filter(RiskEntry.owner_id.isnot(None),
                                      RiskEntry.status.in_(RISK_ACTIVE_STATUSES)).all()):
         _add(r.owner_id, "risk", r)
+    for r in (RiskEntry.query.filter(RiskEntry.owner_id.isnot(None),
+                                     RiskEntry.status == "accepted",
+                                     RiskEntry.acceptance_expires_at.isnot(None)).all()):
+        _add(r.owner_id, "acceptance", r)
+    since = ((now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+             - timedelta(hours=DIGEST_REOPENED_HOURS))
+    for r in (RiskEntry.query.filter(RiskEntry.owner_id.isnot(None),
+                                     RiskEntry.status != "accepted",
+                                     RiskEntry.acceptance_expired_at >= since.replace(tzinfo=None))
+              .order_by(RiskEntry.acceptance_expired_at).all()):
+        pending.setdefault(r.owner_id, _empty_bucket())["reopened"].append(r)
 
     for bucket in pending.values():
-        for items in bucket.values():
-            items.sort(key=lambda i: i["state"]["date"])
+        for key in ("overdue", "due_soon", "acceptances"):
+            bucket[key].sort(key=lambda i: i["state"]["date"])
     return pending
 
 
@@ -75,20 +101,35 @@ def _line(item, links):
     elif item["kind"] == "policy":
         head = f"Policy: {obj.title}"
         link = links["policy"](obj.id)
+    elif item["kind"] == "acceptance":
+        head = f"Risk: {obj.title}"
+        link = links["acceptances"]
     else:
         head = f"Risk: {obj.title}"
         link = links["risks"]
     return [f"  - {head}", f"    {st['reason']} {when}  {link}"]
 
 
+def _reopened_line(risk, links):
+    from ..local_dates import app_tz, local_day
+    when = local_day(risk.acceptance_expired_at, app_tz()).strftime("%Y-%m-%d")
+    return [f"  - Risk: {risk.title}",
+            f"    Acceptance expired, reopened {when}  {links['reopened']}"]
+
+
 def build_digest(user, bucket, links):
     """(subject, body) for one user."""
     n_over, n_soon = len(bucket["overdue"]), len(bucket["due_soon"])
+    n_acc, n_reopen = len(bucket.get("acceptances", ())), len(bucket.get("reopened", ()))
     parts = []
     if n_over:
         parts.append(f"{n_over} overdue")
     if n_soon:
         parts.append(f"{n_soon} due soon")
+    if n_acc:
+        parts.append(f"{n_acc} acceptance{'s' if n_acc != 1 else ''} expiring")
+    if n_reopen:
+        parts.append(f"{n_reopen} reopened")
     subject = f"[PWNBroker] GRC reviews: {', '.join(parts)}"
     lines = [f"Hello {user.username},", "",
              "These GRC items you own need attention in PWNBroker:", ""]
@@ -98,6 +139,19 @@ def build_digest(user, bucket, links):
         lines += [f"{title} ({len(bucket[key])})", "-" * (len(title) + 4)]
         for item in bucket[key]:
             lines += _line(item, links)
+        lines.append("")
+    acc, reopened = bucket.get("acceptances") or [], bucket.get("reopened") or []
+    if acc:
+        title = "Risk acceptances expiring"
+        lines += [f"{title} ({len(acc)})", "-" * (len(title) + 4)]
+        for item in acc:
+            lines += _line(item, links)
+        lines.append("")
+    if reopened:
+        title = "Risk acceptances expired and reopened"
+        lines += [f"{title} ({len(reopened)})", "-" * (len(title) + 4)]
+        for risk in reopened:
+            lines += _reopened_line(risk, links)
         lines.append("")
     lines += [f"Your controls: {links['my_controls']}", "",
               "Sent daily by PWNBroker while you have overdue or due-soon items."]

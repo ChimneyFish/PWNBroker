@@ -4,14 +4,22 @@ the templates (Jinja global ``review_state``), the framework ``?review=``
 filter, the GRC dashboard summary, the compliance audit PDF and the daily
 owner digest.
 
-    review_state(obj, now=None) -> {"state": "overdue"|"due_soon"|"ok",
+    review_state(obj, now=None) -> {"state": "overdue"|"due_soon"|"ok"
+                                             |"no_expiry",
                                     "kind": "due_date"|"next_review"
-                                            |"policy_review"|"risk_target",
+                                            |"policy_review"|"risk_target"
+                                            |"acceptance_expiry",
                                     "date": datetime (aware, UTC),
                                     "day": date,   # the calendar day to display
                                     "reason": str,
                                     "days": int}   # days until day, <0 = late
                                   | None           # nothing scheduled
+
+An accepted RiskEntry gets kind "acceptance_expiry" (spec 05): its
+acceptance_expires_at is a real instant (end of the picked day in the app
+timezone), so its day is the app-timezone day. Past that day (the expiry job
+hasn't reopened it yet) it is "overdue". With no expiry set the state is
+"no_expiry" (date/day/days None): shown, never counted or emailed.
 
 Display ``day`` (or ``format_review_day``), not ``date``: for the date-only
 kinds it is the stored calendar date, for "next_review" it is the app-timezone
@@ -45,11 +53,15 @@ REASON_ASSESSMENT = "Assessment due"
 REASON_REVIEW = "Review due"
 REASON_POLICY = "Policy review due"
 REASON_RISK = "Risk treatment due"
+REASON_ACCEPTANCE = "Acceptance expires"
+REASON_NO_EXPIRY = "No expiry set"
 
 KIND_DUE_DATE = "due_date"          # ComplianceControl.due_date (date-only)
 KIND_NEXT_REVIEW = "next_review"    # ControlAssessment.next_review (instant)
 KIND_POLICY = "policy_review"       # Policy.review_date (date-only)
 KIND_RISK = "risk_target"           # RiskEntry.target_date (date-only)
+KIND_ACCEPTANCE = "acceptance_expiry"   # RiskEntry.acceptance_expires_at (instant)
+STATE_NO_EXPIRY = "no_expiry"
 DATE_ONLY_KINDS = (KIND_DUE_DATE, KIND_POLICY, KIND_RISK)
 
 AUTO_MARKER = "auto"   # same marker as grc/auto_assess.py
@@ -62,24 +74,16 @@ def _utc(dt):
 
 
 def _app_tz():
-    """The configured app timezone (TimeConfig), cached on the app context so
-    a framework page with hundreds of controls queries it once."""
-    from zoneinfo import ZoneInfo
+    """The configured app timezone (TimeConfig), cached per request in
+    app/local_dates.app_tz so a page with hundreds of rows queries it once."""
     try:
-        from flask import g, has_app_context
+        from flask import has_app_context
         if has_app_context():
-            tz = getattr(g, "_grc_review_tz", None)
-            if tz is None:
-                from ..models import TimeConfig
-                cfg = TimeConfig.query.first()
-                try:
-                    tz = ZoneInfo((cfg.timezone if cfg else None) or "UTC")
-                except Exception:
-                    tz = ZoneInfo("UTC")
-                g._grc_review_tz = tz
-            return tz
+            from ..local_dates import app_tz
+            return app_tz()
     except Exception:
         pass
+    from zoneinfo import ZoneInfo
     return ZoneInfo("UTC")
 
 
@@ -187,6 +191,13 @@ def review_state(obj, now=None):
             return None
         candidates.append((*_date_only(obj.review_date), REASON_POLICY, KIND_POLICY))
     elif isinstance(obj, RiskEntry):
+        if obj.status == "accepted":
+            exp = getattr(obj, "acceptance_expires_at", None)
+            if exp is None:
+                return {"state": STATE_NO_EXPIRY, "kind": KIND_ACCEPTANCE, "date": None,
+                        "day": None, "reason": REASON_NO_EXPIRY, "days": None}
+            candidates.append((*_instant(exp), REASON_ACCEPTANCE, KIND_ACCEPTANCE))
+            return _classify(candidates, now)
         if obj.status not in RISK_ACTIVE_STATUSES or obj.target_date is None:
             return None
         candidates.append((*_date_only(obj.target_date), REASON_RISK, KIND_RISK))

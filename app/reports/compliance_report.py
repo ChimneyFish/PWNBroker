@@ -99,11 +99,48 @@ def overdue_review_rows(controls, now=None):
             for d, cid, title, owner, reason in rows]
 
 
-def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
+def risk_acceptance_rows(risks, now=None, tz=None):
+    """Rows for the "Risk acceptances" section (spec 05): accepted risks and
+    acceptances that lapsed in the last 30 days, soonest expiry first. Each
+    row is (title, owner, "user on YYYY-MM-DD", expires, renewals) as plain
+    strings; the expires cell is "YYYY-MM-DD", "No expiry set" or
+    "Expired YYYY-MM-DD (reopened)"."""
+    from datetime import timedelta
+    from ..grc.risk_acceptance import EXPIRED_WINDOW_DAYS
+    from ..local_dates import app_tz, local_day
+    tz = tz or app_tz()
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(days=EXPIRED_WINDOW_DAYS)
+
+    def _aware(dt):
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+    rows = []
+    for r in risks:
+        if r.status == "accepted":
+            exp = r.acceptance_expires_at
+            expires = local_day(exp, tz).isoformat() if exp else "No expiry set"
+            key = (0, _aware(exp) if exp else datetime.max.replace(tzinfo=timezone.utc))
+        elif r.acceptance_expired_at is not None and _aware(r.acceptance_expired_at) >= since:
+            expires = f"Expired {local_day(r.acceptance_expired_at, tz).isoformat()} (reopened)"
+            key = (1, _aware(r.acceptance_expired_at))
+        else:
+            continue
+        who = r.accepter.username if getattr(r, "accepter", None) else ""
+        on = local_day(r.accepted_at, tz).isoformat() if r.accepted_at else ""
+        accepted = " on ".join(x for x in (who, on) if x) or "—"
+        owner = r.owner.username if r.owner else "Unassigned"
+        rows.append((key, r.title or "", owner, accepted, expires, str(r.acceptance_renewals or 0)))
+    rows.sort(key=lambda x: (x[0], x[1]))
+    return [row[1:] for row in rows]
+
+
+def generate_compliance_pdf(fw, by_cat, evidence_by_control=None, risk_acceptances=None):
     """
     fw              : ComplianceFramework ORM object
     by_cat          : dict[category_str, list[ComplianceControl]]
     evidence_by_control : dict[control_id, list[EvidenceFile]] or None
+    risk_acceptances : rows from risk_acceptance_rows() or None (section omitted)
     Returns bytes of the PDF.
     """
     evidence_by_control = evidence_by_control or {}
@@ -268,6 +305,7 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
         story.append(od)
     else:
         story.append(Paragraph("None", S["body"]))
+
     story.append(PageBreak())
 
     # ── Control Details ───────────────────────────────────────────────────────
@@ -359,6 +397,34 @@ def generate_compliance_pdf(fw, by_cat, evidence_by_control=None):
 
         story.append(Spacer(1, 4 * mm))
 
+    # ── Risk acceptances (spec 05) ────────────────────────────────────────────
+    if risk_acceptances is not None:
+        story.append(PageBreak())
+        story.append(Paragraph("Risk acceptances", S["h2"]))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=4))
+        if risk_acceptances:
+            ra_rows = [["Risk", "Owner", "Accepted by / on", "Expires", "Renewals"]]
+            for title, owner, accepted, expires, renewals in risk_acceptances:
+                ra_rows.append([Paragraph(_esc(title), S["small"]), Paragraph(_esc(owner), S["small"]),
+                                Paragraph(_esc(accepted), S["small"]),
+                                Paragraph(_esc(expires), S["small"]), renewals])
+            ra = Table(ra_rows, colWidths=[56 * mm, 26 * mm, 34 * mm, 30 * mm, 14 * mm], repeatRows=1)
+            ra.setStyle(TableStyle([
+                ("BACKGROUND",    (0, 0), (-1, 0), DARK),
+                ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
+                ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("FONTSIZE",      (0, 0), (-1, -1), 7.5),
+                ("ALIGN",         (4, 0), (4, -1), "CENTER"),
+                ("ROWBACKGROUNDS",(0, 1), (-1, -1), [WHITE, LGRAY]),
+                ("VALIGN",        (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING",    (0, 0), (-1, -1), 1.5 * mm),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5 * mm),
+                ("GRID",          (0, 0), (-1, -1), 0.3, BORDER),
+                ("LINEBELOW",     (0, 0), (-1, 0), 1, SLATE),
+            ]))
+            story.append(ra)
+        else:
+            story.append(Paragraph("None", S["body"]))
     # ── Evidence Index ────────────────────────────────────────────────────────
     all_ev = [ef for ev_list in evidence_by_control.values() for ef in ev_list]
     if all_ev:

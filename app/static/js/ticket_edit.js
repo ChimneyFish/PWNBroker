@@ -11,6 +11,24 @@
   const dueEl = $('edit-due'), resetBtn = $('edit-due-reset'), hintEl = $('edit-due-hint');
   const reqEl = $('edit-due-required'), errEl = $('edit-error'), saveBtn = $('edit-save');
   const shortSla = modalEl.dataset.slaStyle === 'short';
+  const acceptWrap = $('edit-accept-wrap'), acceptEl = $('edit-accept-expires'), acceptHint = $('edit-accept-hint');
+
+  // Acceptance expiry limits (spec 05). today is the app-timezone day from the
+  // server, so the browser's timezone never shifts them.
+  const today = modalEl.dataset.today || new Date().toISOString().slice(0, 10);
+  const acceptDefaultDays = parseInt(modalEl.dataset.acceptDefaultDays, 10) || 90;
+  const acceptMaxDays = parseInt(modalEl.dataset.acceptMaxDays, 10) || 365;
+  function addDays(ymd, n) {
+    const [y, m, d] = ymd.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+  }
+  const acceptMax = addDays(today, acceptMaxDays);
+  const acceptDefault = addDays(today, Math.min(acceptDefaultDays, acceptMaxDays));
+  if (acceptEl) {
+    acceptEl.min = today;
+    acceptEl.max = acceptMax;
+    acceptHint.textContent = `Today to ${acceptMax} (at most ${acceptMaxDays} days). When it passes, the ticket reopens.`;
+  }
 
   let cur = null;        // the ticket being edited (from the button's data-*)
   let resetDue = false;  // "Reset to SLA" was clicked and not overridden since
@@ -27,6 +45,16 @@
     $('edit-notes-label').textContent = isAccept ? 'Risk Acceptance Justification' : 'Add Note';
     notesEl.placeholder = isAccept ? 'Why is this risk acceptable? (required)'
                                    : 'Optional note (prepended with timestamp)';
+    if (acceptWrap) {
+      acceptWrap.style.display = isAccept ? 'block' : 'none';
+      // Legacy acceptance (accepted before expiry dates existed): optional, not
+      // prefilled, so an unrelated edit doesn't silently time-box it.
+      const legacy = !!cur && cur.status === 'accepted_risk' && !cur.acceptExpires;
+      acceptEl.required = isAccept && !legacy;
+      if (acceptHint && isAccept && legacy) acceptHint.textContent = 'No expiry set yet. Pick a date to time-box this acceptance, or leave empty to keep it as is.';
+      // Prefill: the current expiry for an already-accepted ticket, else the default.
+      if (isAccept && !acceptEl.value && !legacy) acceptEl.value = (cur && cur.acceptExpires) || acceptDefault;
+    }
   }
 
   // Assigning to a (different) user makes the due date required for this save.
@@ -58,12 +86,14 @@
       btn, id: d.ticketId, status: d.status, assignee: d.assignee || '',
       due: d.due || '', source: d.dueSource || 'sla', slaDue: d.slaDue || '',
       slaDays: d.slaDays || '', slaReason: d.slaReason || '', fixed: d.dueFixed === '1',
+      acceptExpires: d.acceptExpires || '',
     };
     resetDue = false;
     statusEl.value = cur.status;
     assigneeEl.value = cur.assignee;
     notesEl.value = '';
     dueEl.value = cur.due;
+    if (acceptEl) acceptEl.value = cur.acceptExpires;
     clearError();
     toggleJustification();
     syncDueRequired();
@@ -86,6 +116,7 @@
     }
   });
   dueEl.addEventListener('input', () => { resetDue = false; clearError(); renderDueHint(); });
+  if (acceptEl) acceptEl.addEventListener('input', clearError);
   resetBtn.addEventListener('click', () => {
     resetDue = true;
     dueEl.value = cur.slaDue;
@@ -109,6 +140,19 @@
       showError('A justification is required to accept this risk.');
       return;
     }
+    const accepting = status === 'accepted_risk' && !!acceptEl;
+    const acceptVal = accepting ? acceptEl.value : '';
+    // An already-accepted ticket keeps its stored expiry untouched even if that
+    // day is now past (the expiry job handles it); only a new date is checked.
+    const acceptUnchanged = cur.status === 'accepted_risk'
+      && (acceptVal === cur.acceptExpires);   // incl. legacy: empty stays empty
+    if (accepting && !acceptUnchanged) {
+      let msg = '';
+      if (!acceptVal) msg = 'Pick the date this risk acceptance expires.';
+      else if (acceptVal < today) msg = 'The acceptance expiry must be today or later.';
+      else if (acceptVal > acceptMax) msg = `The acceptance expiry can be at most ${acceptMaxDays} days ahead (${acceptMax}).`;
+      if (msg) { showError(msg); acceptEl.focus(); return; }
+    }
     if (assigning() && !due) {
       showError('Pick a due date for this assignment.');
       dueEl.focus();
@@ -129,6 +173,7 @@
     fd.append('status', status);
     fd.append('assigned_to', assigneeEl.value);
     fd.append('notes', notesVal);
+    if (accepting) fd.append('acceptance_expires', acceptVal);
     if (resetDue) fd.append('reset_due_date', '1');
     else if (sendDue) fd.append('due_date', due);
 
@@ -146,7 +191,8 @@
 
     // A status change moves the row between filters and changes the GRC risk
     // badge and the stat cards: reload. Otherwise patch the row in place.
-    if (data.status !== cur.status || data.due_date === undefined) { location.reload(); return; }
+    if (data.status !== cur.status || data.due_date === undefined
+        || (accepting && acceptVal !== cur.acceptExpires)) { location.reload(); return; }
     updateRow(data, sendDue);
     modal.hide();
   }

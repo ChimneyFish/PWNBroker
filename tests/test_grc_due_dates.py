@@ -325,7 +325,9 @@ def test_policy_review_date(app):
 
 @pytest.mark.parametrize("status,expected", [
     ("open", "overdue"), ("in_treatment", "overdue"),
-    ("closed", None), ("accepted", None), ("mitigated", None), ("transferred", None),
+    # Spec 05: an accepted risk is about its acceptance expiry, not the
+    # treatment target date; with no expiry set that is "no_expiry".
+    ("closed", None), ("accepted", "no_expiry"), ("mitigated", None), ("transferred", None),
 ])
 def test_risk_target_date(app, status, expected):
     with app.app_context():

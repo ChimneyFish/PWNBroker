@@ -156,6 +156,7 @@
             {{ t.status | replace('_', ' ') | upper }}
           </span>
           {{ tc.lifecycle_badges(t) }}
+          {{ tc.accepted_until(t) }}
           {% if t.risk_entry %}
           <a href="{{ url_for('grc.risks') }}?status=accepted#risk-row-{{ t.risk_entry.id }}"
              class="badge bg-info bg-opacity-20 text-info no-underline block mt-1" style="font-size:0.6rem">

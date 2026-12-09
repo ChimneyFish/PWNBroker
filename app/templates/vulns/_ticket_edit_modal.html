@@ -3,7 +3,10 @@
    the device page's compact SLA badges when a row is re-rendered in place. #}
 <div class="modal fade" id="editModal" tabindex="-1"
      data-sla-style="{{ 'short' if sla_short else 'long' }}"
-     data-current-user="{{ current_user.username }}">
+     data-current-user="{{ current_user.username }}"
+     data-today="{{ now() | localdt('%Y-%m-%d') }}"
+     data-accept-default-days="{{ risk_accept_default_days if risk_accept_default_days is defined else 90 }}"
+     data-accept-max-days="{{ risk_accept_max_days if risk_accept_max_days is defined else 365 }}">
   <div class="modal-dialog">
     <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
       <div class="modal-header" style="border-color:var(--border-color)">
@@ -50,6 +53,13 @@
           <textarea id="edit-notes" class="form-control form-control-sm" rows="3"
                     style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)"
                     placeholder="Optional note (prepended with timestamp)"></textarea>
+        </div>
+        {# Spec 05: shown (and required) only while the status is Accepted Risk. #}
+        <div class="mb-4" id="edit-accept-wrap" style="display:none">
+          <label class="form-label small text-muted" for="edit-accept-expires">Acceptance expires <span style="color:#c62828">*</span></label>
+          <input type="date" id="edit-accept-expires" class="form-control form-control-sm"
+                 style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
+          <div class="text-muted mt-1" id="edit-accept-hint" style="font-size:0.7rem"></div>
         </div>
         <div id="edit-error" class="small" role="alert" style="display:none;color:#c62828"></div>
       </div>

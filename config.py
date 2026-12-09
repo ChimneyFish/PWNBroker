@@ -102,6 +102,11 @@ class Config:
     # Daily 07:00 (app timezone) email to control/policy/risk owners listing
     # their overdue and due-soon items. Uses Settings -> Email (SMTP).
     GRC_DIGEST_ENABLED = os.environ.get("GRC_DIGEST_ENABLED", "true").lower() not in ("0", "false", "no", "off")
+    # Time-boxed risk acceptance (spec 05). DEFAULT pre-fills the expiry date
+    # picker (today + N days); MAX is the hard limit on how far ahead an
+    # acceptance may run.
+    RISK_ACCEPT_DEFAULT_DAYS = int(os.environ.get("RISK_ACCEPT_DEFAULT_DAYS", "90"))
+    RISK_ACCEPT_MAX_DAYS = int(os.environ.get("RISK_ACCEPT_MAX_DAYS", "365"))
     # Optional external base URL (e.g. https://pwnbroker.example.com) so links
     # in notification emails are absolute. Unset = site-relative paths.
     APP_BASE_URL = os.environ.get("PWNBROKER_BASE_URL", "")

@@ -83,7 +83,9 @@ def index():
     review_summary = {
         "controls": review_counts(all_controls),
         "policies": review_counts(policies),
-        "risks":    review_counts(risks),
+        # Treatment target dates only; acceptance expiry has its own count
+        # (acceptance_counts) so an expiring acceptance isn't counted twice.
+        "risks":    review_counts([r for r in risks if r.status != "accepted"]),
     }
     by_fw = {}
     for c in all_controls:
@@ -130,18 +132,46 @@ def index():
                            tactic_counts=tactic_counts,
                            enriched_count=enriched_count,
                            total_cve_count=total_cve_count,
-                           review_summary=review_summary)
+                           review_summary=review_summary,
+                           acceptance_counts=_acceptance_counts(risks))
 
 
 # ── Acceptable Risk ───────────────────────────────────────────────────────────
 
-@grc_bp.route("/risks")
-@login_required
-def risks():
+RISK_CATEGORIES = ("technical", "operational", "compliance", "strategic", "financial")
+RISK_STATUSES = ("open", "in_treatment", "mitigated", "accepted", "transferred", "closed")
+RISK_CLOSED_STATUSES = ("mitigated", "closed", "accepted", "transferred")
+RISK_TITLE_MAX = 200
+RISK_TEXT_MAX = 20000
+# Editable fields (create form = edit modal = POST /grc/risks/<id>/update).
+RISK_FIELDS = ("title", "description", "category", "likelihood", "impact", "status",
+               "owner_id", "asset_id", "mitigation_plan", "target_date",
+               "residual_likelihood", "residual_impact")
+
+
+def _acceptance_counts(risks=None):
+    from ...grc.risk_acceptance import acceptance_counts
+    return acceptance_counts(risks)
+
+
+def _acceptance_filter_arg():
+    """?acceptance=expiring|expired|no_expiry, anything else = no filter ("")."""
+    from ...grc.risk_acceptance import ACCEPTANCE_FILTERS
+    v = request.args.get("acceptance", "")
+    return v if v in ACCEPTANCE_FILTERS else ""
+
+
+def _render_risks(status=200):
+    from sqlalchemy.orm import selectinload
+    from ...grc.risk_acceptance import acceptance_counts, filter_by_acceptance
     _ensure_seeded()
-    status_f   = request.args.get("status", "open")
+    acceptance_f = _acceptance_filter_arg()
+    # The acceptance filter alone (digest / dashboard links) looks at every
+    # status: expiring risks are "accepted", expired ones "open".
+    status_f   = request.args.get("status") or ("all" if acceptance_f else "open")
     category_f = request.args.get("category", "")
-    q = RiskEntry.query
+    q = RiskEntry.query.options(selectinload(RiskEntry.owner), selectinload(RiskEntry.asset),
+                                selectinload(RiskEntry.vuln_ticket))
     if status_f == "open":
         q = q.filter(RiskEntry.status.in_(["open", "in_treatment"]))
     elif status_f != "all":
@@ -152,12 +182,208 @@ def risks():
     review_f = _review_filter_arg()
     if review_f:
         all_risks = filter_by_review(all_risks, review_f)
+    if acceptance_f:
+        all_risks = filter_by_acceptance(all_risks, acceptance_f)
     users  = User.query.order_by(User.username).all()
     assets = Asset.query.order_by(Asset.ip_address).all()
     return render_template("grc/risks.html", risks=all_risks,
                            status_filter=status_f, category_filter=category_f,
                            review_filter=review_f,
-                           users=users, assets=assets)
+                           acceptance_filter=acceptance_f,
+                           acceptance_counts=acceptance_counts(),
+                           users=users, assets=assets), status
+
+
+@grc_bp.route("/risks")
+@login_required
+def risks():
+    return _render_risks()
+
+
+def _risk_fail(msg, status=400, field=None):
+    """Form routes (create / accept-vuln): JSON {ok: false, error[, field]}
+    with `status` for JSON clients; a plain form post gets the flash and a
+    redirect to /grc/risks (PRG). Nothing has been saved when this is called."""
+    from ..decorators import _wants_json
+    db.session.rollback()
+    if _wants_json():
+        body = {"ok": False, "error": msg}
+        if field:
+            body["field"] = field
+        return jsonify(body), status
+    flash(msg, "warning")
+    return redirect(url_for("grc.risks"))   # post-redirect-get: a refresh can't resubmit
+
+
+def _json_fail(msg, status=400, field=None):
+    db.session.rollback()
+    body = {"ok": False, "error": msg}
+    if field:
+        body["field"] = field
+    return jsonify(body), status
+
+
+def _request_src():
+    """Form fields, or a JSON object body. None for a non-object JSON body."""
+    if request.is_json:
+        body = request.get_json(silent=True)
+        return body if isinstance(body, dict) else None
+    return request.form
+
+
+def _as_text(v):
+    """A submitted scalar as stripped text; None if it isn't a scalar."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return v.strip()
+    return None
+
+
+def _parse_score(raw, label, optional):
+    txt = _as_text(raw)
+    msg = f"{label} must be a whole number from 1 to 5."
+    if txt is None:
+        return None, msg
+    if txt == "":
+        return None, (None if optional else f"{label} is required.")
+    # isascii: "²".isdigit() is True but int("²") fails.
+    if not (txt.isascii() and txt.isdigit()) or len(txt) > 2 or not 1 <= int(txt) <= 5:
+        return None, msg
+    return int(txt), None
+
+
+def _parse_ref(raw, model, label):
+    """"" -> None (cleared); an existing row's id -> that id."""
+    txt = _as_text(raw)
+    if txt == "":
+        return None, None
+    if txt is None or not (txt.isascii() and txt.isdigit()) or len(txt) > 12:
+        return None, f"Unknown {label}."
+    if db.session.get(model, int(txt)) is None:
+        return None, f"Unknown {label}."
+    return int(txt), None
+
+
+def _parse_target_date(raw, current=None):
+    """Optional YYYY-MM-DD stored as UTC midnight (date-only, like control
+    due dates). A new date can't be in the past; re-sending the stored one
+    (even if past) is fine."""
+    import re
+    txt = _as_text(raw)
+    if txt == "":
+        return None, None
+    if txt is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", txt):
+        return None, "Target date must be a date (YYYY-MM-DD)."
+    try:
+        d = datetime.strptime(txt, "%Y-%m-%d").date()
+    except ValueError:
+        return None, "Target date must be a date (YYYY-MM-DD)."
+    value = datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+    if current is not None and _as_utc(current).date() == d:
+        return value, None
+    if d < app_today():
+        return None, "Target date can't be in the past."
+    return value, None
+
+
+def _risk_values(src, risk=None):
+    """Validate the editable risk fields. Creating (risk None): missing
+    fields get the form defaults. Updating: only the fields sent change;
+    an empty value clears an optional field. Returns (values, error, field)."""
+    def present(f):
+        return risk is None or f in src
+
+    vals = {}
+    if present("title"):
+        title = _as_text(src.get("title"))
+        if not title:
+            return None, "Title is required.", "title"
+        if len(title) > RISK_TITLE_MAX:
+            return None, f"Title can be at most {RISK_TITLE_MAX} characters.", "title"
+        vals["title"] = title
+    for f, label in (("description", "Description"), ("mitigation_plan", "Mitigation plan")):
+        if present(f):
+            txt = _as_text(src.get(f))
+            if txt is None:
+                return None, f"{label} must be text.", f
+            if len(txt) > RISK_TEXT_MAX:
+                return None, f"{label} can be at most {RISK_TEXT_MAX} characters.", f
+            vals[f] = txt
+    if present("category"):
+        cat = _as_text(src.get("category")) or ("technical" if risk is None else "")
+        if cat not in RISK_CATEGORIES:
+            return None, "Invalid category.", "category"
+        vals["category"] = cat
+    if present("status"):
+        st = _as_text(src.get("status")) or ("open" if risk is None else "")
+        if st not in RISK_STATUSES:
+            return None, "Invalid status.", "status"
+        vals["status"] = st
+    for f, label in (("likelihood", "Likelihood"), ("impact", "Impact")):
+        if present(f):
+            raw = src.get(f)
+            if risk is None and raw in (None, ""):
+                raw = "3"
+            n, err = _parse_score(raw, label, optional=False)
+            if err:
+                return None, err, f
+            vals[f] = n
+    for f, label in (("residual_likelihood", "Residual likelihood"),
+                     ("residual_impact", "Residual impact")):
+        if present(f):
+            n, err = _parse_score(src.get(f), label, optional=True)
+            if err:
+                return None, err, f
+            vals[f] = n
+    for f, model, label in (("owner_id", User, "owner"), ("asset_id", Asset, "asset")):
+        if present(f):
+            ref, err = _parse_ref(src.get(f), model, label)
+            if err:
+                return None, err, f
+            vals[f] = ref
+    if present("target_date"):
+        d, err = _parse_target_date(src.get("target_date"),
+                                    risk.target_date if risk is not None else None)
+        if err:
+            return None, err, "target_date"
+        vals["target_date"] = d
+    return vals, None, None
+
+
+def _risk_json(r, tz=None):
+    """The risk as the edit / renew endpoints return it."""
+    from ...grc.risk_acceptance import expiry_day
+    from ...local_dates import app_tz, local_day
+    tz = tz or app_tz()
+    st = review_state(r)
+    return {
+        "id": r.id, "title": r.title, "description": r.description or "",
+        "category": r.category, "status": r.status,
+        "likelihood": r.likelihood, "impact": r.impact,
+        "residual_likelihood": r.residual_likelihood, "residual_impact": r.residual_impact,
+        "risk_score": r.risk_score, "risk_level": r.risk_level,
+        "residual_score": r.residual_score, "residual_level": r.residual_level,
+        "owner_id": r.owner_id, "owner": r.owner.username if r.owner else None,
+        "asset_id": r.asset_id,
+        "mitigation_plan": r.mitigation_plan or "",
+        "target_date": _as_utc(r.target_date).strftime("%Y-%m-%d") if r.target_date else None,
+        "vuln_ticket_id": r.vuln_ticket_id,
+        "acceptance_expires": expiry_day(r, tz),
+        "accepted_at": (_as_utc(r.accepted_at).astimezone(tz).strftime("%Y-%m-%d %H:%M")
+                        if r.accepted_at else None),
+        "accepted_by": r.accepter.username if r.accepter else None,
+        "acceptance_renewals": r.acceptance_renewals or 0,
+        "acceptance_expired_at": (local_day(r.acceptance_expired_at, tz).isoformat()
+                                  if r.acceptance_expired_at else None),
+        "review_state": ({"state": st["state"], "kind": st["kind"],
+                          "date": st["day"].isoformat() if st["day"] else None,
+                          "reason": st["reason"], "days": st["days"]} if st else None),
+    }
 
 
 @grc_bp.route("/risks/open-vulns")
@@ -189,44 +415,83 @@ def accept_vuln_risk():
     """Mark an open vulnerability finding as an accepted risk directly from
     GRC — the same acceptance path used on the Vulnerability Tickets pages,
     so the underlying ticket closes out of vuln management and future scans
-    remember the acceptance instead of re-flagging it."""
-    vuln_ticket_id = request.form.get("vuln_ticket_id", type=int)
-    justification  = request.form.get("description", "").strip()
-    if not vuln_ticket_id or not justification:
-        flash("Choose an asset and a finding, and provide a justification.", "warning")
-        return redirect(url_for("grc.risks"))
-
-    t = VulnTicket.query.get_or_404(vuln_ticket_id)
-    old_status = t.status
-    t.status = "accepted_risk"
-    t.patched_at = None
-    t.risk_justification = justification
-
+    remember the acceptance instead of re-flagging it. Time-boxed (spec 05):
+    acceptance_expires is required. Errors: 400 (validation), 404 (no such
+    finding), 409 (finding no longer open / sync running); nothing saved."""
+    from ...grc.risk_acceptance import parse_acceptance_expiry, expiry_day
     from ...grc.risk_sync import sync_risk_entry
-    risk = sync_risk_entry(t, justification, current_user.id)
-
-    owner_id = request.form.get("owner_id", type=int)
-    if owner_id:
-        risk.owner_id = owner_id
-    likelihood = request.form.get("likelihood", type=int)
-    if likelihood:
-        risk.likelihood = likelihood
-    target_date = _parse_date(request.form.get("target_date", ""))
-    if target_date:
-        risk.target_date = target_date
-    mitigation = request.form.get("mitigation_plan", "").strip()
-    if mitigation:
-        risk.mitigation_plan = mitigation
-
-    db.session.commit()
-
+    from ...vuln_sync import ticket_write_lock, TicketLockTimeout
     from ...audit import log_action
-    if old_status != "accepted_risk":
-        log_action("vuln.status_change", entity_type="vuln_ticket", entity_id=t.id,
-                   entity_name=t.vuln_name or t.title, detail=f"{old_status} → accepted_risk")
+    from ..decorators import _wants_json
+
+    src = _request_src()
+    if src is None:
+        return _risk_fail("The JSON body must be an object.")
+    tid_txt = _as_text(src.get("vuln_ticket_id"))
+    justification = _as_text(src.get("description"))
+    if not tid_txt or not justification:
+        return _risk_fail("Choose an asset and a finding, and provide a justification.")
+    if not (tid_txt.isascii() and tid_txt.isdigit()) or len(tid_txt) > 12:
+        return _risk_fail("Unknown finding.", field="vuln_ticket_id")
+    if len(justification) > RISK_TEXT_MAX:
+        return _risk_fail(f"Justification can be at most {RISK_TEXT_MAX} characters.",
+                          field="description")
+    _, acc_end, err = parse_acceptance_expiry(src.get("acceptance_expires"))
+    if err:
+        return _risk_fail(err, field="acceptance_expires")
+    owner_id, err = _parse_ref(src.get("owner_id"), User, "owner")
+    if err:
+        return _risk_fail(err, field="owner_id")
+    likelihood = None
+    if _as_text(src.get("likelihood")):
+        likelihood, err = _parse_score(src.get("likelihood"), "Likelihood", optional=True)
+        if err:
+            return _risk_fail(err, field="likelihood")
+    target_date, err = _parse_target_date(src.get("target_date"))
+    if err:
+        return _risk_fail(err, field="target_date")
+    mitigation = _as_text(src.get("mitigation_plan"))
+    if mitigation is None or len(mitigation) > RISK_TEXT_MAX:
+        return _risk_fail("Invalid mitigation plan.", field="mitigation_plan")
+
+    t = db.session.get(VulnTicket, int(tid_txt))
+    if t is None:
+        return _risk_fail("Finding not found.", status=404, field="vuln_ticket_id")
+    try:
+        with ticket_write_lock(timeout=30):
+            db.session.refresh(t)
+            old_status = t.status
+            if old_status not in ("open", "in_progress"):
+                return _risk_fail(f"This finding is no longer open "
+                                  f"({old_status.replace('_', ' ')}).", status=409)
+            t.status = "accepted_risk"
+            t.patched_at = None
+            t.fixed_by_scan_id = None
+            t.risk_justification = justification
+            risk = sync_risk_entry(t, justification, current_user.id, expires_at=acc_end)
+            if owner_id:
+                risk.owner_id = owner_id
+            if likelihood:
+                risk.likelihood = likelihood
+            if target_date:
+                risk.target_date = target_date
+            if mitigation:
+                risk.mitigation_plan = mitigation
+            db.session.commit()
+    except TicketLockTimeout:
+        return _risk_fail("A ticket sync is running — try again in a moment.", status=409)
+
+    day = expiry_day(risk)
+    log_action("vuln.status_change", entity_type="vuln_ticket", entity_id=t.id,
+               entity_name=t.vuln_name or t.title, detail=f"{old_status} → accepted_risk")
     log_action("risk.accept_from_vuln", entity_type="risk_entry", entity_id=risk.id,
                entity_name=risk.title, detail=f"Vuln ticket #{t.id}: {justification[:200]}")
-    flash(f"'{t.vuln_name or t.title}' marked as acceptable risk.", "success")
+    log_action("risk.accept", entity_type="risk", entity_id=risk.id, entity_name=risk.title,
+               detail=f"Accepted until {day} (vuln ticket #{t.id})")
+    if _wants_json():
+        return jsonify(ok=True, risk_id=risk.id, ticket_id=t.id, status=risk.status,
+                       acceptance_expires=day)
+    flash(f"'{t.vuln_name or t.title}' marked as acceptable risk until {day}.", "success")
     return redirect(url_for("grc.risks"))
 
 
@@ -234,27 +499,35 @@ def accept_vuln_risk():
 @login_required
 @admin_required
 def create_risk():
-    r = RiskEntry(
-        title           = request.form.get("title", "").strip(),
-        description     = request.form.get("description", "").strip(),
-        category        = request.form.get("category", "technical"),
-        likelihood      = int(request.form.get("likelihood", 3)),
-        impact          = int(request.form.get("impact", 3)),
-        status          = request.form.get("status", "open"),
-        owner_id        = request.form.get("owner_id", type=int) or None,
-        asset_id        = request.form.get("asset_id", type=int) or None,
-        mitigation_plan = request.form.get("mitigation_plan", "").strip(),
-        target_date     = _parse_date(request.form.get("target_date", "")),
-        created_by      = current_user.id,
-    )
-    if not r.title:
-        flash("Title is required.", "warning")
-        return redirect(url_for("grc.risks"))
+    """Fields: RISK_FIELDS, plus acceptance_expires (required when status is
+    accepted). Form post: flash + redirect, also on errors (PRG). JSON clients get {ok, risk_id, status, acceptance_expires}."""
+    from ...grc.risk_acceptance import parse_acceptance_expiry, mark_accepted, expiry_day
+    from ...audit import log_action
+    from ..decorators import _wants_json
+    src = _request_src()
+    if src is None:
+        return _risk_fail("The JSON body must be an object.")
+    vals, err, field = _risk_values(src)
+    if err:
+        return _risk_fail(err, field=field)
+    acc_end = None
+    if vals["status"] == "accepted":
+        _, acc_end, err = parse_acceptance_expiry(src.get("acceptance_expires"))
+        if err:
+            return _risk_fail(err, field="acceptance_expires")
+    r = RiskEntry(created_by=current_user.id, **vals)
+    if acc_end is not None:
+        mark_accepted(r, acc_end, current_user.id)
     db.session.add(r)
     db.session.commit()
-    from ...audit import log_action
     log_action("risk.create", entity_type="risk", entity_id=r.id, entity_name=r.title,
                detail=f"Score: {r.risk_score} ({r.risk_level})")
+    if acc_end is not None:
+        log_action("risk.accept", entity_type="risk", entity_id=r.id, entity_name=r.title,
+                   detail=f"Accepted until {expiry_day(r)}")
+    if _wants_json():
+        return jsonify(ok=True, risk_id=r.id, status=r.status,
+                       acceptance_expires=expiry_day(r))
     flash(f"Risk '{r.title}' created.", "success")
     return redirect(url_for("grc.risks"))
 
@@ -263,41 +536,188 @@ def create_risk():
 @login_required
 @admin_required
 def update_risk(risk_id):
-    r = RiskEntry.query.get_or_404(risk_id)
-    r.title            = request.form.get("title", r.title).strip()
-    r.description      = request.form.get("description", "").strip()
-    r.category         = request.form.get("category", r.category)
-    r.likelihood       = int(request.form.get("likelihood", r.likelihood))
-    r.impact           = int(request.form.get("impact", r.impact))
-    r.status           = request.form.get("status", r.status)
-    r.owner_id         = request.form.get("owner_id", type=int) or None
-    r.asset_id         = request.form.get("asset_id", type=int) or None
-    r.mitigation_plan  = request.form.get("mitigation_plan", "").strip()
-    r.target_date      = _parse_date(request.form.get("target_date", ""))
-    rl = request.form.get("residual_likelihood", type=int)
-    ri = request.form.get("residual_impact", type=int)
-    r.residual_likelihood = rl or None
-    r.residual_impact     = ri or None
-    if r.status in ("mitigated", "closed", "accepted", "transferred") and not r.closed_at:
-        r.closed_at = datetime.now(timezone.utc)
-    db.session.commit()
+    """Edit modal (admin only). Form or JSON object with any of RISK_FIELDS
+    (absent = unchanged, empty = cleared for optional fields) and
+    acceptance_expires: required when the status changes to accepted; on a
+    risk that stays accepted, the same day is a no-op and another day
+    changes the expiry (not a renewal). Any bad value: 400 JSON
+    {ok: false, error, field}, nothing saved. 200: {ok, risk_score,
+    risk_level, status, acceptance_expires, renewals, risk: {...}}.
+    The linked vuln ticket follows the risk (spec 05 lead decision): leaving
+    accepted reopens an accepted_risk ticket (new SLA cycle); moving back to
+    accepted re-accepts an open / in_progress one. Runs under
+    ticket_write_lock (409 if a sync holds it)."""
+    from ...vuln_sync import ticket_write_lock, TicketLockTimeout
+    try:
+        with ticket_write_lock(timeout=30):
+            return _update_risk(risk_id)
+    except TicketLockTimeout:
+        return _json_fail("A ticket sync is running — try again in a moment.", 409)
+
+
+def _update_risk(risk_id):
+    from ...grc.risk_acceptance import (parse_acceptance_expiry, mark_accepted,
+                                        clear_acceptance, set_expiry, expiry_day,
+                                        expires_day, reopen_linked_ticket,
+                                        reaccept_linked_ticket)
+    from ...local_dates import app_tz
     from ...audit import log_action
+    r = db.session.get(RiskEntry, risk_id)
+    if r is None:
+        return _json_fail("Risk not found.", 404)
+    src = _request_src()
+    if src is None:
+        return _json_fail("The JSON body must be an object.")
+    vals, err, field = _risk_values(src, r)
+    if err:
+        return _json_fail(err, field=field)
+
+    tz = app_tz()
+    old_status = r.status
+    new_status = vals.get("status", old_status)
+    entering = new_status == "accepted" and old_status != "accepted"
+    staying = new_status == "accepted" and old_status == "accepted"
+    leaving = old_status == "accepted" and new_status != "accepted"
+    acc_raw = _as_text(src.get("acceptance_expires"))
+    acc_end = None
+    old_day = expiry_day(r, tz)
+    if entering or (staying and acc_raw and acc_raw != old_day):
+        _, acc_end, err = parse_acceptance_expiry(acc_raw, tz)
+        if err:
+            return _json_fail(err, field="acceptance_expires")
+
+    changed = [f for f, v in vals.items() if getattr(r, f) != v
+               and not (f == "target_date" and v is not None and r.target_date is not None
+                        and _as_utc(r.target_date) == v)]
+    for f, v in vals.items():
+        setattr(r, f, v)
+    now = datetime.now(timezone.utc)
+    ticket, t_old = None, None
+    if entering:
+        ticket, t_old = reaccept_linked_ticket(
+            r, r.description or "Accepted risk",
+            f"Risk accepted until {expires_day(acc_end, tz)} by {current_user.username} "
+            f"— re-accepted")
+        mark_accepted(r, acc_end, current_user.id, now)
+    elif staying and acc_end is not None:
+        set_expiry(r, acc_end)
+    elif leaving:
+        clear_acceptance(r)
+        t_old = "accepted_risk"
+        ticket = reopen_linked_ticket(r, "Risk acceptance withdrawn — reopened", now)
+    if r.status in RISK_CLOSED_STATUSES and not r.closed_at:
+        r.closed_at = now
+    elif r.status not in RISK_CLOSED_STATUSES:
+        r.closed_at = None            # reopened: no longer closed
+    db.session.commit()
+
     log_action("risk.update", entity_type="risk", entity_id=r.id, entity_name=r.title,
-               detail=f"Status: {r.status} | Score: {r.risk_score}")
-    return jsonify(ok=True, risk_score=r.risk_score, risk_level=r.risk_level, status=r.status)
+               detail=f"Status: {r.status} | Score: {r.risk_score}"
+                      + (f" | Changed: {', '.join(changed)}" if changed else ""))
+    new_day = expiry_day(r, tz)
+    if entering:
+        log_action("risk.accept", entity_type="risk", entity_id=r.id, entity_name=r.title,
+                   detail=f"Accepted until {new_day}")
+    elif staying and acc_end is not None:
+        log_action("risk.acceptance_expiry_change", entity_type="risk", entity_id=r.id,
+                   entity_name=r.title, detail=f"{old_day or 'no expiry'} → {new_day}")
+    if ticket is not None:
+        why = (f"risk accepted until {new_day}" if entering
+               else f"risk acceptance withdrawn, risk now {r.status}")
+        log_action("vuln.status_change", entity_type="vuln_ticket", entity_id=ticket.id,
+                   entity_name=ticket.vuln_name or ticket.title,
+                   detail=f"{t_old} → {ticket.status} ({why})")
+    return jsonify(ok=True, risk_score=r.risk_score, risk_level=r.risk_level, status=r.status,
+                   acceptance_expires=new_day, renewals=r.acceptance_renewals or 0,
+                   risk=_risk_json(r, tz))
+
+
+@grc_bp.route("/risks/<int:risk_id>/renew", methods=["POST"])
+@login_required
+def renew_risk(risk_id):
+    """Renew a risk acceptance: admins and the risk's owner (403 JSON for
+    anyone else). Form or JSON: acceptance_expires (same rules as accepting)
+    and justification (required). Works on an accepted risk, or on one the
+    expiry job reopened (re-accepts it and its ticket). JSON always:
+    200 {ok, status, acceptance_expires, renewals}; 400 bad input;
+    404 no such risk; 409 not renewable / sync running."""
+    from ...grc.risk_acceptance import (parse_acceptance_expiry, user_may_renew,
+                                        is_renewable, renew_acceptance, RenewConflict,
+                                        expiry_day, JUSTIFICATION_MAX, AUDIT_TEXT_MAX)
+    from ...local_dates import app_tz
+    from ...vuln_sync import ticket_write_lock, TicketLockTimeout
+    from ...audit import log_action
+    r = db.session.get(RiskEntry, risk_id)
+    if r is None:
+        return _json_fail("Risk not found.", 404)
+    if not user_may_renew(r, current_user):
+        return _json_fail("Only an admin or the risk's owner can renew this acceptance.", 403)
+    if not is_renewable(r):
+        return _json_fail("Only an accepted risk, or one whose acceptance expired, "
+                          "can be renewed.", 409)
+    src = _request_src()
+    if src is None:
+        return _json_fail("The JSON body must be an object.")
+    tz = app_tz()
+    _, acc_end, err = parse_acceptance_expiry(src.get("acceptance_expires"), tz)
+    if err:
+        return _json_fail(err, field="acceptance_expires")
+    justification = _as_text(src.get("justification"))
+    if not justification:
+        return _json_fail("A justification is required to renew.", field="justification")
+    if len(justification) > JUSTIFICATION_MAX:
+        return _json_fail(f"Justification can be at most {JUSTIFICATION_MAX} characters.",
+                          field="justification")
+    try:
+        with ticket_write_lock(timeout=30):
+            db.session.refresh(r)
+            try:
+                old_day, ticket, t_old = renew_acceptance(r, acc_end, justification,
+                                                          current_user, tz=tz)
+            except RenewConflict as e:
+                return _json_fail(str(e), 409)
+            db.session.commit()
+    except TicketLockTimeout:
+        return _json_fail("A ticket sync is running — try again in a moment.", 409)
+
+    new_day = expiry_day(r, tz)
+    log_action("risk.acceptance_renew", entity_type="risk", entity_id=r.id, entity_name=r.title,
+               detail=f"{old_day or 'no expiry'} → {new_day} (renewal "
+                      f"#{r.acceptance_renewals}): {justification[:AUDIT_TEXT_MAX]}")
+    if ticket is not None:
+        log_action("vuln.status_change", entity_type="vuln_ticket", entity_id=ticket.id,
+                   entity_name=ticket.vuln_name or ticket.title,
+                   detail=f"{t_old} → accepted_risk (risk acceptance renewed until {new_day})")
+    return jsonify(ok=True, status=r.status, acceptance_expires=new_day,
+                   renewals=r.acceptance_renewals)
 
 
 @grc_bp.route("/risks/<int:risk_id>/delete", methods=["POST"])
 @login_required
 @admin_required
 def delete_risk(risk_id):
-    r = RiskEntry.query.get_or_404(risk_id)
-    title = r.title
-    db.session.delete(r)
-    db.session.commit()
+    """Delete a risk. A linked accepted_risk ticket is reopened first (new
+    SLA cycle), so deleting the risk can't leave an acceptance with no
+    expiry behind (spec 05 lead decision). Under ticket_write_lock."""
+    from ...grc.risk_acceptance import reopen_linked_ticket
+    from ...vuln_sync import ticket_write_lock, TicketLockTimeout
     from ...audit import log_action
+    try:
+        with ticket_write_lock(timeout=30):
+            r = RiskEntry.query.get_or_404(risk_id)
+            title = r.title
+            ticket = reopen_linked_ticket(r, "Risk entry deleted — reopened")
+            db.session.delete(r)
+            db.session.commit()
+    except TicketLockTimeout:
+        flash("A ticket sync is running — try deleting again in a moment.", "warning")
+        return redirect(url_for("grc.risks"))
     log_action("risk.delete", entity_type="risk", entity_id=risk_id, entity_name=title)
-    flash("Risk deleted.", "info")
+    if ticket is not None:
+        log_action("vuln.status_change", entity_type="vuln_ticket", entity_id=ticket.id,
+                   entity_name=ticket.vuln_name or ticket.title,
+                   detail="accepted_risk → open (risk entry deleted)")
+    flash("Risk deleted." + (" Its accepted finding was reopened." if ticket else ""), "info")
     return redirect(url_for("grc.risks"))
 
 
@@ -1089,8 +1509,14 @@ def compliance_report(framework_id):
     for ev in all_evidence:
         evidence_by_control.setdefault(ev.control_id, []).append(ev)
 
-    from ...reports.compliance_report import generate_compliance_pdf
-    pdf_bytes = generate_compliance_pdf(fw, by_cat, evidence_by_control)
+    from sqlalchemy.orm import selectinload
+    from ...reports.compliance_report import generate_compliance_pdf, risk_acceptance_rows
+    acc_risks = (RiskEntry.query
+                 .options(selectinload(RiskEntry.owner), selectinload(RiskEntry.accepter))
+                 .filter(db.or_(RiskEntry.status == "accepted",
+                                RiskEntry.acceptance_expired_at.isnot(None))).all())
+    pdf_bytes = generate_compliance_pdf(fw, by_cat, evidence_by_control,
+                                        risk_acceptances=risk_acceptance_rows(acc_risks))
 
     safe = (fw.short_name or fw.name).replace(" ", "_")
     filename = f"audit_{safe}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.pdf"

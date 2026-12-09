@@ -11,6 +11,8 @@
   <span class="badge bg-danger">{% if not short %}Breached {% endif %}+{{ t.days_overdue }}d</span>
   {% elif ss == 'due_soon' %}
   <span class="badge bg-warning text-dark">Due Soon</span>
+  {% elif ss == 'resolved' and t.status == 'accepted_risk' %}
+  <span class="text-muted" title="Accepted risk: no remediation SLA while the acceptance lasts">—</span>
   {% elif ss == 'resolved' %}
   <span class="badge bg-success">Met</span>
   {% elif ss == 'on_track' or short %}
@@ -27,6 +29,7 @@
   {% if t.is_unproven %}—
   {% elif t.status == 'patched' and t.patched_at %}
     <span class="text-success">{{ t.patched_at | localdt('%Y-%m-%d') }}</span>
+  {% elif t.status == 'accepted_risk' %}—{# no remediation deadline while accepted #}
   {% elif t.due_date %}
     {% set ss = t.sla_status %}
     <span class="due-date"{% if ss == 'overdue' %} style="color:#c62828;font-weight:600"{% elif ss == 'due_soon' %} style="color:#b45309;font-weight:600"{% endif %}{% if reason and t.due_date_source == 'manual' %} title="SLA policy would give: {{ reason }}"{% endif %}>{{ t.due_date | localdt('%Y-%m-%d') }}</span>
@@ -77,6 +80,48 @@
 {% endif %}
 {%- endmacro %}
 
+{# Spec 05: the linked RiskEntry's acceptance expiry as the picked app-timezone
+   day ("YYYY-MM-DD"), or '' when there is none. #}
+{% macro accepted_until_day(t) -%}
+{%- set re = t.risk_entry if t.risk_entry is defined else none -%}
+{%- set exp = re.acceptance_expires_at if (re and re.acceptance_expires_at is defined) else none -%}
+{{- exp | localdt('%Y-%m-%d') if (t.status == 'accepted_risk' and exp) else '' -}}
+{%- endmacro %}
+
+{# Spec 05: "Accepted until YYYY-MM-DD" under the status of an accepted_risk
+   ticket. Amber when the acceptance ends within 14 days (or has passed and the
+   expiry job hasn't reopened it yet), muted otherwise. Legacy acceptances
+   without an expiry say so. #}
+{% macro accepted_until(t) -%}
+{% if t.status == 'accepted_risk' and t.risk_entry is defined and t.risk_entry %}
+{%- set re = t.risk_entry -%}
+{%- set exp = re.acceptance_expires_at if re.acceptance_expires_at is defined else none -%}
+{%- set rs = review_state(re) if review_state is defined else none -%}
+{%- if rs and rs.kind == 'acceptance_expiry' -%}
+  {%- set soon = rs.state in ('due_soon', 'overdue') -%}
+{%- else -%}
+  {#- Fallback while review_state lacks the kind. -#}
+  {%- set soon = exp and (exp.replace(tzinfo=none) - now().replace(tzinfo=none)).days <= 14 -%}
+{%- endif -%}
+{% if exp %}
+<div class="accepted-until mt-1" id="accepted-until-{{ t.id }}"
+     style="font-size:0.65rem;white-space:nowrap;{% if soon %}color:#b45309;font-weight:600{% else %}color:#64748b{% endif %}"
+     title="{% if soon %}Risk acceptance ends soon: renew it in GRC Acceptable Risk or the ticket reopens{% else %}Risk acceptance end date; the ticket reopens after it{% endif %}">
+  {% if soon %}<i class="bi bi-hourglass-split me-1"></i>{% endif %}Accepted until {{ exp | localdt('%Y-%m-%d') }}
+</div>
+{% elif re.acceptance_expires_at is defined %}
+<div class="accepted-until accepted-no-expiry mt-1" id="accepted-until-{{ t.id }}"
+     style="font-size:0.65rem;white-space:nowrap;color:#b45309"
+     title="Accepted before expiry dates were required. Set one from the edit button or GRC Acceptable Risk.">No expiry set</div>
+{% endif %}
+{% elif t.status == 'accepted_risk' %}
+{#- Legacy accepted ticket with no risk entry behind it: same hint. -#}
+<div class="accepted-until accepted-no-expiry mt-1" id="accepted-until-{{ t.id }}"
+     style="font-size:0.65rem;white-space:nowrap;color:#b45309"
+     title="Accepted before expiry dates were required. Set one from the edit button.">No expiry set</div>
+{% endif %}
+{%- endmacro %}
+
 {# Edit button: all modal prefill values travel as escaped data-* attributes. #}
 {% macro edit_button(t, title='Edit ticket') -%}
 <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ticket-edit-btn"
@@ -89,7 +134,9 @@
         data-sla-days="{{ t.sla_days or '' }}"
         data-sla-reason="{{ t.sla_reason if (t.sla_reason is defined and t.sla_reason) else '' }}"
         data-due-fixed="{{ '1' if (t.is_unproven or (t.status == 'patched' and t.patched_at)) else '' }}"
+        data-accept-expires="{{ accepted_until_day(t) }}"
         title="{{ title }}" aria-label="{{ title }} #{{ t.id }}">
   <i class="bi bi-pencil"></i>
 </button>
 {%- endmacro %}
+

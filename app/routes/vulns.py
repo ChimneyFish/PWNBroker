@@ -141,7 +141,10 @@ def device(target_id):
     q           = VulnTicket.query.filter_by(target_id=target_id)
     if host_filter:
         q = q.filter_by(host_ip=host_filter)
-    tickets = q.order_by(VulnTicket.severity, VulnTicket.status).all()
+    # risk_entry batched: accepted_risk rows show "Accepted until" (spec 05).
+    from sqlalchemy.orm import selectinload
+    tickets = (q.options(selectinload(VulnTicket.risk_entry))
+               .order_by(VulnTicket.severity, VulnTicket.status).all())
     users   = User.query.order_by(User.username).all()
     return render_template("vulns/device.html",
                            target=target, tickets=tickets, users=users,
@@ -201,7 +204,10 @@ def tickets():
         q = q.filter(VulnTicket.status == "in_progress",
                      VulnTicket.rescan_verdict == "verified")
 
-    all_tickets = q.order_by(VulnTicket.due_date.asc()).all()
+    # risk_entry batched: accepted_risk rows show "Accepted until" (spec 05).
+    from sqlalchemy.orm import selectinload
+    all_tickets = (q.options(selectinload(VulnTicket.risk_entry))
+                   .order_by(VulnTicket.due_date.asc()).all())
     if life_f:
         prop = "is_resurfaced" if life_f == "resurfaced" else life_f
         all_tickets = [t for t in all_tickets if getattr(t, prop)]
@@ -261,46 +267,29 @@ _SETTABLE_STATUSES = ("open", "in_progress", "patched", "accepted_risk",
                       "false_positive", "not_exploitable")
 
 
-def _app_tz():
-    from zoneinfo import ZoneInfo
-    from ..models import TimeConfig
-    cfg = TimeConfig.query.first()
-    try:
-        return ZoneInfo((cfg.timezone if cfg else None) or "UTC")
-    except Exception:
-        return ZoneInfo("UTC")
-
-
-def _local_day(dt, tz):
-    """The calendar date a stored (UTC) datetime shows as in the app timezone."""
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(tz).date()
-
-
-def _parse_due_date(raw, tz):
-    """"YYYY-MM-DD" → (local date, end of that day in tz as UTC) or None."""
-    import re
-    from datetime import time
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        return None
-    try:
-        d = datetime.strptime(raw, "%Y-%m-%d").date()
-    except ValueError:
-        return None
-    try:
-        end = datetime.combine(d, time(23, 59, 59), tzinfo=tz).astimezone(timezone.utc)
-    except (OverflowError, ValueError):
-        return None   # e.g. 9999-12-31 in a timezone behind UTC
-    return d, end
+# Shared with the risk acceptance expiry (spec 05): app/local_dates.py.
+from ..local_dates import (app_tz as _app_tz, local_day as _local_day,  # noqa: E402
+                           parse_local_day as _parse_due_date)
 
 
 @vulns_bp.route("/tickets/<int:ticket_id>/update", methods=["POST"])
 @login_required
 @admin_required
 def ticket_update(ticket_id):
+    # Ticket writes go through the sync lock (standing rule), so a sync pass
+    # running meanwhile can't overwrite this edit with its stale copy.
+    from ..vuln_sync import ticket_write_lock, TicketLockTimeout
+    try:
+        with ticket_write_lock(timeout=30):
+            return _ticket_update(ticket_id)
+    except TicketLockTimeout:
+        db.session.rollback()
+        return jsonify(ok=False, error="A ticket sync is running — try again in a moment."), 409
+
+
+def _ticket_update(ticket_id):
+    from ..grc.risk_acceptance import (parse_acceptance_expiry, clear_acceptance,
+                                       set_expiry, expiry_day)
     t          = VulnTicket.query.get_or_404(ticket_id)
     new_status = request.form.get("status", "").strip()
     notes      = request.form.get("notes",  "").strip()
@@ -310,6 +299,10 @@ def ticket_update(ticket_id):
         assigned = assigned.strip()
     due_raw    = request.form.get("due_date", "").strip()
     reset_due  = request.form.get("reset_due_date", "").strip() == "1"
+    # Spec 05: required when the status changes to accepted_risk. On a ticket
+    # that stays accepted_risk, the same day as now is a no-op and another
+    # day changes the linked risk's expiry (admin edit, not a renewal).
+    acc_raw    = request.form.get("acceptance_expires", "").strip()
 
     old_status = t.status
     entering_accepted_risk = new_status == "accepted_risk" and old_status != "accepted_risk"
@@ -338,6 +331,16 @@ def ticket_update(ticket_id):
         return jsonify(ok=False, error="Send either a due date or a reset to SLA, not both."), 400
 
     tz = _app_tz()
+    acc_end = None          # aware UTC end of the accepted-until day
+    staying_accepted = old_status == "accepted_risk" and new_status in ("", "accepted_risk")
+    if entering_accepted_risk:
+        _, acc_end, err = parse_acceptance_expiry(acc_raw, tz)
+        if err:
+            return jsonify(ok=False, error=err), 400
+    elif staying_accepted and acc_raw and acc_raw != expiry_day(t.risk_entry, tz):
+        _, acc_end, err = parse_acceptance_expiry(acc_raw, tz)
+        if err:
+            return jsonify(ok=False, error=err), 400
     # Compared as the page shows it: the stored UTC date in the app timezone.
     old_due_day = _local_day(t.due_date, tz)
     # Picking the date while assigning someone counts as a manual date, even
@@ -386,12 +389,26 @@ def ticket_update(ticket_id):
         t.due_date_set_at = datetime.now(timezone.utc)
 
     risk = None
+    expiry_change = None    # (old day, new day) for an accepted ticket's risk
     if entering_accepted_risk:
         t.risk_justification = notes
-        risk = sync_risk_entry(t, notes, current_user.id)
+        risk = sync_risk_entry(t, notes, current_user.id, expires_at=acc_end)
     elif leaving_accepted_risk and t.risk_entry:
         t.risk_entry.status    = "closed"
         t.risk_entry.closed_at = datetime.now(timezone.utc)
+        clear_acceptance(t.risk_entry)
+    elif staying_accepted and acc_end is not None:
+        old_acc_day = expiry_day(t.risk_entry, tz)
+        if t.risk_entry is None or t.risk_entry.status != "accepted":
+            # Accepted ticket without an accepted risk behind it (legacy):
+            # accepting it now creates/re-accepts the risk with this expiry.
+            justification = t.risk_justification or notes or "Accepted risk"
+            risk = sync_risk_entry(t, justification, current_user.id, expires_at=acc_end)
+            entering_accepted_risk = True
+            notes = notes or justification
+        else:
+            set_expiry(t.risk_entry, acc_end)
+            expiry_change = (old_acc_day, expiry_day(t.risk_entry, tz))
 
     db.session.commit()
 
@@ -403,6 +420,13 @@ def ticket_update(ticket_id):
     if entering_accepted_risk:
         log_action("risk.accept_from_vuln", entity_type="risk_entry", entity_id=risk.id,
                    entity_name=risk.title, detail=f"Vuln ticket #{t.id}: {notes[:200]}")
+        log_action("risk.accept", entity_type="risk", entity_id=risk.id, entity_name=risk.title,
+                   detail=f"Accepted until {expiry_day(risk, tz)} (vuln ticket #{t.id})")
+    if expiry_change:
+        log_action("risk.acceptance_expiry_change", entity_type="risk",
+                   entity_id=t.risk_entry.id, entity_name=t.risk_entry.title,
+                   detail=f"{expiry_change[0] or 'no expiry'} → {expiry_change[1]} "
+                          f"(vuln ticket #{t.id})")
     new_due_day = _local_day(t.due_date, tz)
     due_str = new_due_day.isoformat() if new_due_day else None
     if due_changed:
@@ -431,6 +455,9 @@ def ticket_update(ticket_id):
                             .astimezone(tz).strftime("%Y-%m-%d %H:%M")
                             if t.due_date_set_at else None),
         "risk_entry_id":   risk.id if risk else (t.risk_entry.id if t.risk_entry else None),
+        # Spec 05: the linked risk's accepted-until day while accepted_risk.
+        "acceptance_expires": (expiry_day(t.risk_entry, tz)
+                               if t.status == "accepted_risk" and t.risk_entry else None),
     })
 
 
