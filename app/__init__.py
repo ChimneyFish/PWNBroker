@@ -205,13 +205,20 @@ def create_app(config_class=Config):
             return redirect(url_for("users.mfa_setup"))
 
     with app.app_context():
+        # Before anything rebuilds/extends vuln_tickets: does this DB predate
+        # the rescan verdict columns? (Then they're backfilled once below.)
+        backfill_verdicts = _table_lacks_column("vuln_tickets", "rescan_verdict")
         db.create_all()
         _migrate_vuln_ticket_scan_result_nullable(app)
         _migrate_columns(app)
         _migrate_dedupe_assets(app)
         _migrate_indexes(app)
         _migrate_encrypt_secrets(app)
+        from .sla import seed_sla_policy
+        seed_sla_policy()   # defaults = the old fixed SLA; before any ticket write
         _migrate_unproven_tickets(app)
+        if backfill_verdicts:
+            _backfill_rescan_verdicts(app)   # once: the boot that adds the column
         _seed_email_detection_rules(app)
         _seed_admin(app)
         _recover_orphaned_scans(app)
@@ -319,7 +326,12 @@ def _migrate_vuln_ticket_scan_result_nullable(app):
     VulnTicket.__table__.create(bind=db.engine)
 
     with db.engine.connect() as conn:
-        cols = ", ".join(c.name for c in VulnTicket.__table__.columns)
+        # Only the columns the old table has: newer ones are added by the
+        # model's create() above and take their server defaults (selecting
+        # every model column failed with "no such column" on old DBs).
+        old_cols = {row[1] for row in
+                    conn.execute(text("PRAGMA table_info(vuln_tickets_old)")).fetchall()}
+        cols = ", ".join(c.name for c in VulnTicket.__table__.columns if c.name in old_cols)
         conn.execute(text(f"INSERT INTO vuln_tickets ({cols}) SELECT {cols} FROM vuln_tickets_old"))
         conn.execute(text("DROP TABLE vuln_tickets_old"))
         conn.commit()
@@ -374,6 +386,7 @@ def _migrate_columns(app):
             ("ssh_password",       "TEXT"),
             ("ssh_private_key",    "TEXT"),
             ("ssh_key_passphrase", "TEXT"),
+            ("cve_lookup_ok",      "BOOLEAN"),   # NULL on older scans
         ],
         "scan_results": [
             ("fixed_version", "VARCHAR(100)"),
@@ -385,6 +398,7 @@ def _migrate_columns(app):
             ("match_confidence", "VARCHAR(20) DEFAULT 'none'"),
             ("verification_status", "VARCHAR(20) DEFAULT 'unconfirmed'"),
             ("verification_evidence", "TEXT"),
+            ("cve_lookup", "BOOLEAN"),   # port rows; NULL on older ones
         ],
         "endpoint_agents": [
             ("agent_version",       "VARCHAR(20)"),
@@ -414,6 +428,20 @@ def _migrate_columns(app):
             ("due_date_source", "VARCHAR(10)"),
             ("due_date_set_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
             ("due_date_set_at", "DATETIME"),
+            # Spec 03+04 (lifecycle + SLA policy). No backfill: the
+            # resurfaced count starts at 0 on upgrade.
+            ("sla_reason",         "VARCHAR(120)"),
+            ("fixed_by_scan_id",   "INTEGER REFERENCES scans(id) ON DELETE SET NULL"),
+            ("resurfaced_count",   "INTEGER NOT NULL DEFAULT 0"),
+            ("last_resurfaced_at", "DATETIME"),
+            # Rescan verdict in columns (backfilled once from notes, see
+            # _backfill_rescan_verdicts).
+            ("rescan_verdict",         "VARCHAR(20)"),
+            ("rescan_verdict_scan_id", "INTEGER"),
+        ],
+        "assets": [
+            # Existing devices become "medium" = ×100%: no SLA change.
+            ("criticality", "VARCHAR(10) NOT NULL DEFAULT 'medium'"),
         ],
         "risk_entries": [
             ("vuln_ticket_id", "INTEGER"),
@@ -494,13 +522,16 @@ def _migrate_columns(app):
             ("saml_metadata_xml",  "TEXT"),
         ],
     }
+    added = set()
     with db.engine.connect() as conn:
         for table, cols in new_cols.items():
             existing = [row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()]
             for col_name, col_type in cols:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}"))
+                    added.add((table, col_name))
         conn.commit()
+    return added
 
 
 def _migrate_unproven_tickets(app):
@@ -509,8 +540,7 @@ def _migrate_unproven_tickets(app):
     as result_type "unverified" and gave their tickets status "unverified"
     (not counted, no SLA); fold both back in. Idempotent: does nothing once
     no such rows remain."""
-    from datetime import timedelta
-    from .models import ScanResult, VulnTicket, _SLA_DAYS
+    from .models import ScanResult, VulnTicket
     n = (ScanResult.query.filter(ScanResult.result_type == "unverified")
          .update({ScanResult.result_type: "vulnerability"}, synchronize_session=False))
     if n:
@@ -518,16 +548,66 @@ def _migrate_unproven_tickets(app):
     db.session.commit()
 
     moved = 0
+    from .sla import recompute_sla_due
     for t in VulnTicket.query.filter(VulnTicket.status == "unverified").all():
-        sla = _SLA_DAYS.get(t.severity, 90)
-        t.status, t.sla_days = "open", sla
-        # A due date a person picked survives (spec 02b).
-        if t.opened_at and t.due_date_source != "manual":
-            t.due_date = t.opened_at + timedelta(days=sla)
+        t.status = "open"
+        # Through the one SLA helper: a due date a person picked survives
+        # (spec 02b); otherwise the policy date from opened_at (spec 04).
+        if t.opened_at:
+            recompute_sla_due(t)
         moved += 1
     if moved:
         db.session.commit()
         app.logger.info("Moved %d unverified vuln tickets to open (labelled Unverified)", moved)
+
+
+def _table_lacks_column(table, column):
+    """True if `table` exists but has no `column` (False on a fresh DB)."""
+    from sqlalchemy import text
+    with db.engine.connect() as conn:
+        cols = [row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()]
+    return bool(cols) and column not in cols
+
+
+_RESCAN_NOTE_RES = (
+    # (verdict, pattern) for the automation notes written before verdicts
+    # were stored in columns (round 1 / spec 03).
+    ("verified",      r"^Verified: not detected in (?:quick )?\w+ scan #(\d+)\b"),
+    ("still_present", r"^Still present in (?:quick )?\w+ scan #(\d+)$"),
+    ("ruled_out",     r"^Ruled out \(not exploitable\) in scan #(\d+)\b"),
+)
+
+
+def _backfill_rescan_verdicts(app):
+    """One-time, on the boot that adds vuln_tickets.rescan_verdict: rebuild
+    the verdict history (VulnTicketRescan) from the "[<ts> auto] …" notes
+    written before, and set each ticket's latest verdict from its newest
+    such note (a newer "Re-detected" note means no current verdict). After
+    this, nothing reads notes for automation state."""
+    import re
+    from .models import VulnTicket, VulnTicketRescan
+    auto = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} auto\] (.*)$")
+    pats = [(v, re.compile(p)) for v, p in _RESCAN_NOTE_RES]
+    n = 0
+    for t in VulnTicket.query.filter(VulnTicket.notes.contains(" auto] ")).all():
+        seen, latest_done = set(), False
+        for line in (t.notes or "").splitlines():      # newest first
+            m = auto.match(line.strip())
+            if not m:
+                continue
+            text = m.group(1)
+            hit = next(((v, int(mm.group(1))) for v, p in pats if (mm := p.match(text))), None)
+            if not latest_done:
+                latest_done = True
+                if hit:
+                    t.rescan_verdict, t.rescan_verdict_scan_id = hit
+            if hit and hit not in seen:
+                seen.add(hit)
+                db.session.add(VulnTicketRescan(ticket_id=t.id, verdict=hit[0], scan_id=hit[1]))
+                n += 1
+    db.session.commit()
+    if n:
+        app.logger.info("Backfilled %d rescan verdict(s) from ticket notes", n)
 
 
 def _migrate_indexes(app):

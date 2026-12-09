@@ -153,6 +153,11 @@ class Scan(db.Model):
     started_at = db.Column(db.DateTime)
     completed_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    # full / cve scans: True if every CVE lookup ran (mirror or NVD), False
+    # if any failed or couldn't run — then the scan closes no version-matched
+    # ticket (app/vuln_lifecycle.py). NULL: no lookup info (other types,
+    # scans from before this column).
+    cve_lookup_ok = db.Column(db.Boolean)
     results = db.relationship("ScanResult", backref="scan", lazy="dynamic", cascade="all, delete-orphan")
 
     @property
@@ -226,6 +231,11 @@ class ScanResult(db.Model):
     #            installed and serving the port (shown as "Confirmed").
     verification_status = db.Column(db.String(20), default="unconfirmed")  # unconfirmed | confirmed | installed | not_exploitable
     verification_evidence = db.Column(db.Text)
+    # Port rows of full/cve/port scans: whether a CVE version lookup ran for
+    # this port's service (False: no lookup, or -sV didn't identify the
+    # product). Then the scan can't say a version-matched CVE on this port
+    # is gone (app/vuln_lifecycle.py). NULL on older rows: not known.
+    cve_lookup = db.Column(db.Boolean)
     raw_data = db.Column(db.Text)
 
     @property
@@ -739,7 +749,44 @@ class EmailCommSeen(db.Model):
     seen_at = db.Column(db.DateTime, index=True)
 
 
+# Default SLA days per severity. Since spec 04 the live values come from the
+# SlaPolicy row (app/sla.py); this stays as the policy's default source and
+# for importers.
 _SLA_DAYS = {"critical": 1, "high": 7, "medium": 30, "low": 90, "info": 180}
+
+# SlaPolicy defaults: equal to the pre-policy behaviour, so an upgrade
+# changes no due date until an admin edits the policy (KEV only tightens
+# tickets for KEV-listed CVEs).
+SLA_POLICY_DEFAULTS = {
+    **{f"days_{k}": v for k, v in _SLA_DAYS.items()},
+    "kev_enabled": True, "kev_days": 14, "kev_use_cisa_due": True,
+    "crit_pct_critical": 50, "crit_pct_high": 75,
+    "crit_pct_medium": 100, "crit_pct_low": 150,
+}
+
+
+class SlaPolicy(db.Model):
+    """Singleton (id=1): the vuln ticket SLA policy (spec 04). Read through
+    app.sla.get_sla_policy(); edited at /vulns/sla-policy (admin)."""
+    __tablename__ = "sla_policy"
+    id                = db.Column(db.Integer, primary_key=True)
+    days_critical     = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["days_critical"])
+    days_high         = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["days_high"])
+    days_medium       = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["days_medium"])
+    days_low          = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["days_low"])
+    days_info         = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["days_info"])
+    kev_enabled       = db.Column(db.Boolean, nullable=False, default=True)
+    kev_days          = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["kev_days"])
+    kev_use_cisa_due  = db.Column(db.Boolean, nullable=False, default=True)
+    # Asset criticality multipliers, percent of the severity's days.
+    crit_pct_critical = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["crit_pct_critical"])
+    crit_pct_high     = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["crit_pct_high"])
+    crit_pct_medium   = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["crit_pct_medium"])
+    crit_pct_low      = db.Column(db.Integer, nullable=False, default=SLA_POLICY_DEFAULTS["crit_pct_low"])
+    updated_at        = db.Column(db.DateTime)
+    updated_by        = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    updater = db.relationship("User", foreign_keys=[updated_by])
 
 
 class VulnTicket(db.Model):
@@ -780,6 +827,23 @@ class VulnTicket(db.Model):
     assigned_to    = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     notes          = db.Column(db.Text)
     risk_justification = db.Column(db.Text)  # latest accept-risk comment, mirrored to the linked RiskEntry
+    # Why the SLA due date is what it is ("High · 7d", "KEV · CISA due …"),
+    # set whenever app.sla (re)computes it. NULL on older tickets.
+    sla_reason     = db.Column(db.String(120))
+    # Lifecycle (spec 03). fixed_by_scan_id: the scan that verified the fix
+    # when automation patched the ticket; NULL when a person patched it.
+    fixed_by_scan_id   = db.Column(db.Integer, db.ForeignKey("scans.id", ondelete="SET NULL"),
+                                   nullable=True)
+    # Times a patched ticket was reopened by re-detection. Counted from the
+    # upgrade on: older "Re-detected" notes are deliberately not backfilled.
+    resurfaced_count   = db.Column(db.Integer, default=0, server_default="0", nullable=False)
+    last_resurfaced_at = db.Column(db.DateTime)
+    # Latest rescan verdict automation recorded on this ticket (spec 03):
+    # "verified" (covered, not detected) | "still_present" | "ruled_out", and
+    # the scan that gave it. The full per-scan history is VulnTicketRescan.
+    # Cleared when the ticket reopens. Notes only carry the readable text.
+    rescan_verdict         = db.Column(db.String(20))
+    rescan_verdict_scan_id = db.Column(db.Integer)
 
     scan_result = db.relationship("ScanResult",
                                   backref=db.backref("vuln_ticket", uselist=False))
@@ -795,19 +859,55 @@ class VulnTicket(db.Model):
 
     @property
     def sla_due_date(self):
-        """The severity-SLA due date: opened_at + sla_days (the severity's
-        default SLA if the ticket has none). None without opened_at."""
+        """The SLA due date (for display, e.g. the modal's "reset to SLA"
+        preview). For a ticket on its SLA date that's due_date itself (as
+        app.sla computed it, KEV included); for a manual one it's
+        opened_at + sla_days as last computed. Cheap: no queries, except for
+        legacy tickets without sla_days. None without opened_at."""
         if not self.opened_at:
             return None
-        days = self.sla_days or _SLA_DAYS.get(self.severity, 90)
-        return self.opened_at + timedelta(days=days)
+        if self.due_date_source != "manual" and self.due_date is not None:
+            return self.due_date
+        if self.sla_days:
+            return self.opened_at + timedelta(days=self.sla_days)
+        from .sla import ticket_sla
+        return ticket_sla(self)["due"]
 
     def reset_due_date_to_sla(self):
-        """Back to the SLA date; forget who set a manual one."""
-        self.due_date        = self.sla_due_date
-        self.due_date_source = "sla"
-        self.due_date_set_by = None
-        self.due_date_set_at = None
+        """Back to the policy SLA date from opened_at (app.sla.compute_sla:
+        policy days, asset criticality, KEV); forget who set a manual one."""
+        from .sla import reset_to_sla
+        reset_to_sla(self)
+
+    # ── lifecycle (spec 03) ──
+    @property
+    def is_resurfaced(self):
+        return (self.resurfaced_count or 0) > 0 and not self.is_resolved
+
+    @property
+    def fix_verified(self):
+        return self.status == "patched" and self.fixed_by_scan_id is not None
+
+    @property
+    def rescan_verified(self):
+        """In progress, and the latest rescan verdict automation recorded is
+        "verified" (a covering scan didn't detect it). A later verdict (still
+        present, ruled out) or a reopen replaces it. Read from columns only:
+        nothing a person types into the notes can set it."""
+        return self.status == "in_progress" and self.rescan_verdict == "verified"
+
+    @property
+    def is_kev(self):
+        """CVE is on the CISA KEV list. Routes listing many tickets set
+        _kev_flag from one batched lookup (app.sla.kev_cve_set); otherwise
+        this does a single query."""
+        cached = self.__dict__.get("_kev_flag")
+        if cached is not None:
+            return cached
+        if not self.cve_id:
+            return False
+        e = CVEEnrichment.query.filter_by(cve_id=self.cve_id).first()
+        return bool(e and e.kev_listed)
 
     @property
     def is_resolved(self):
@@ -860,6 +960,25 @@ class VulnTicket(db.Model):
         now = datetime.now(timezone.utc)
         due = self.due_date if self.due_date.tzinfo else self.due_date.replace(tzinfo=timezone.utc)
         return max(0, (now - due).days)
+
+
+class VulnTicketRescan(db.Model):
+    """One rescan verdict automation recorded on a ticket (spec 03): the
+    per-scan history behind VulnTicket.rescan_verdict, and what makes each
+    note idempotent (one row, so one note, per ticket+scan+verdict)."""
+    __tablename__ = "vuln_ticket_rescans"
+    id         = db.Column(db.Integer, primary_key=True)
+    ticket_id  = db.Column(db.Integer, db.ForeignKey("vuln_tickets.id", ondelete="CASCADE"),
+                           nullable=False, index=True)
+    scan_id    = db.Column(db.Integer, nullable=False)
+    verdict    = db.Column(db.String(20), nullable=False)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+    ticket = db.relationship("VulnTicket", backref=db.backref(
+        "rescans", lazy="dynamic", cascade="all, delete-orphan", passive_deletes=True))
+
+    __table_args__ = (db.UniqueConstraint("ticket_id", "scan_id", "verdict",
+                                          name="uq_vuln_ticket_rescan"),)
 
 
 class VulnSyncState(db.Model):
@@ -923,6 +1042,10 @@ class Asset(db.Model):
     last_seen   = db.Column(db.DateTime)
     status      = db.Column(db.String(20), default="active")   # active | inactive
     notes       = db.Column(db.Text)
+    # critical | high | medium | low (spec 04): scales the SLA days of this
+    # device's tickets by the policy's crit_pct_<criticality>.
+    criticality = db.Column(db.String(10), default="medium", server_default="medium",
+                            nullable=False)
     created_at  = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
     target = db.relationship("Target", backref="assets")
@@ -1334,3 +1457,17 @@ class EvidenceFile(db.Model):
     framework = db.relationship("ComplianceFramework", foreign_keys=[framework_id], backref="evidence_files")
     control   = db.relationship("ComplianceControl",   foreign_keys=[control_id],   backref="evidence_files")
     policy    = db.relationship("Policy",              foreign_keys=[policy_id],   backref="files")
+
+
+# SQLite doesn't enforce foreign keys here (no PRAGMA foreign_keys), so
+# ON DELETE SET NULL on VulnTicket.fixed_by_scan_id is done by hand: a
+# deleted scan must not leave a "Fixed ✓ scan #N" link to nothing.
+from sqlalchemy import event as _sa_event  # noqa: E402
+
+
+@_sa_event.listens_for(Scan, "after_delete")
+def _clear_fixed_by_scan(mapper, connection, target):
+    connection.execute(
+        VulnTicket.__table__.update()
+        .where(VulnTicket.__table__.c.fixed_by_scan_id == target.id)
+        .values(fixed_by_scan_id=None))

@@ -14,7 +14,8 @@ function escHtml(s) {
   const originalFetch = window.fetch;
 
   window.fetch = function (input, init = {}) {
-    const url = typeof input === 'string' ? input : input.url;
+    // input may be a string, a URL object or a Request.
+    const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : input.url);
     const method = (init.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase();
     const isSameOrigin = url.startsWith('/') || url.startsWith(window.location.origin);
 

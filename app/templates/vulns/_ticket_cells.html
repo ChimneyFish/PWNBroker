@@ -1,6 +1,8 @@
-{# Shared ticket-row cells for vulns/tickets.html and vulns/device.html (spec 02b).
-   static/js/ticket_edit.js re-renders the same markup in place after a save,
-   so keep the two in step. #}
+{# Shared ticket-row cells for vulns/tickets.html and vulns/device.html (spec 02b,
+   lifecycle/SLA badges from spec 03+04).
+   static/js/ticket_edit.js re-renders the SLA and due cells in place after a
+   save, so keep the two in step. Every 03+04 field is guarded with `is defined`
+   so the templates render against an older model too. #}
 
 {% macro sla_cell(t, short=False) -%}
 <td id="sla-{{ t.id }}">
@@ -20,19 +22,59 @@
 {%- endmacro %}
 
 {% macro due_cell(t) -%}
+{% set reason = t.sla_reason if (t.sla_reason is defined and t.sla_reason) else '' %}
 <td class="small text-muted" id="due-{{ t.id }}">
   {% if t.is_unproven %}—
   {% elif t.status == 'patched' and t.patched_at %}
     <span class="text-success">{{ t.patched_at | localdt('%Y-%m-%d') }}</span>
   {% elif t.due_date %}
     {% set ss = t.sla_status %}
-    <span class="due-date"{% if ss == 'overdue' %} style="color:#c62828;font-weight:600"{% elif ss == 'due_soon' %} style="color:#b45309;font-weight:600"{% endif %}>{{ t.due_date | localdt('%Y-%m-%d') }}</span>
+    <span class="due-date"{% if ss == 'overdue' %} style="color:#c62828;font-weight:600"{% elif ss == 'due_soon' %} style="color:#b45309;font-weight:600"{% endif %}{% if reason and t.due_date_source == 'manual' %} title="SLA policy would give: {{ reason }}"{% endif %}>{{ t.due_date | localdt('%Y-%m-%d') }}</span>
     {% if t.due_date_source == 'manual' %}
     <div class="due-set-by" style="font-size:0.65rem;color:#64748b"
          title="{% if t.due_date_set_at %}Set {{ t.due_date_set_at | localdt('%Y-%m-%d %H:%M') }}{% else %}Set manually{% endif %}">set by {{ t.due_date_setter.username if t.due_date_setter else 'unknown' }}</div>
+    {% elif reason %}
+    <div class="sla-reason" style="font-size:0.65rem;color:#64748b" title="SLA policy: {{ reason }}">{{ reason }}</div>
     {% endif %}
   {% else %}—{% endif %}
 </td>
+{%- endmacro %}
+
+{# KEV badge. `kev` overrides the lookup (tickets page passes its enrichment);
+   otherwise the ticket's own is_kev property is used when the model has it. #}
+{% macro kev_badge(t, kev=None, ransomware=False) -%}
+{% set is_kev = kev if kev is not none else (t.is_kev if t.is_kev is defined else False) %}
+{% if is_kev %}
+<span class="badge kev-badge block mt-1 no-underline" style="background:#c62828;color:#fff;font-size:0.6rem;white-space:nowrap"
+      title="CISA Known Exploited Vulnerabilities catalog: confirmed active exploitation in the wild">
+  <i class="bi bi-exclamation-triangle-fill me-1"></i>KEV{% if ransomware %} / Ransomware{% endif %}
+</span>
+{% endif %}
+{%- endmacro %}
+
+{# Lifecycle badges under the status badge: Resurfaced ×N, Fixed ✓ scan #N,
+   Rescan verified. #}
+{% macro lifecycle_badges(t) -%}
+{% if t.is_resurfaced is defined and t.is_resurfaced %}
+{% set _last = t.last_resurfaced_at if t.last_resurfaced_at is defined else None %}
+<span class="badge lc-resurfaced block mt-1" style="background:#c2410c;color:#fff;font-size:0.6rem;white-space:nowrap"
+      title="Was patched, then detected again{% if _last %}. Last resurfaced {{ _last | localdt('%Y-%m-%d %H:%M') }}{% endif %}">
+  <i class="bi bi-arrow-counterclockwise me-1"></i>Resurfaced ×{{ t.resurfaced_count }}
+</span>
+{% endif %}
+{% if t.fix_verified is defined and t.fix_verified and t.fixed_by_scan_id %}
+<a href="{{ url_for('scans.view', scan_id=t.fixed_by_scan_id) }}"
+   class="badge lc-fix-verified block mt-1 no-underline" style="background:#15803d;color:#fff;font-size:0.6rem;white-space:nowrap"
+   title="A scan covering this finding no longer detected it and closed the ticket">
+  Fixed ✓ scan #{{ t.fixed_by_scan_id }}
+</a>
+{% endif %}
+{% if t.status == 'in_progress' and t.rescan_verified is defined and t.rescan_verified %}
+<span class="badge lc-rescan-verified block mt-1" style="background:#13798c;color:#fff;font-size:0.6rem;white-space:nowrap"
+      title="The latest rescan no longer detects this finding. In-progress tickets are closed by hand: confirm and mark it Patched.">
+  <i class="bi bi-check2-circle me-1"></i>Rescan verified
+</span>
+{% endif %}
 {%- endmacro %}
 
 {# Edit button: all modal prefill values travel as escaped data-* attributes. #}
@@ -45,6 +87,7 @@
         data-due-source="{{ t.due_date_source or 'sla' }}"
         data-sla-due="{{ t.sla_due_date | localdt('%Y-%m-%d') if t.sla_due_date else '' }}"
         data-sla-days="{{ t.sla_days or '' }}"
+        data-sla-reason="{{ t.sla_reason if (t.sla_reason is defined and t.sla_reason) else '' }}"
         data-due-fixed="{{ '1' if (t.is_unproven or (t.status == 'patched' and t.patched_at)) else '' }}"
         title="{{ title }}" aria-label="{{ title }} #{{ t.id }}">
   <i class="bi bi-pencil"></i>

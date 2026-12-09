@@ -6,32 +6,65 @@
 
 {% block header_actions %}
 {% include "vulns/_sync_status.html" %}
+{% if current_user.is_admin %}
+<a href="{{ url_for('vulns.sla_policy') }}" class="btn btn-sm btn-outline-secondary" id="sla-policy-link"
+   title="Due-date rules: days per severity, asset criticality, KEV">
+  <i class="bi bi-sliders me-1"></i>SLA Policy
+</a>
+{% endif %}
 <a href="{{ url_for('vulns.index') }}" class="btn btn-sm btn-outline-secondary">
   <i class="bi bi-grid me-1"></i>By Device
 </a>
 {% endblock %}
 
 {% block content %}
+{# Lifecycle filter (spec 03+04); backend ignores unknown values. #}
+{% set lc_filter = lifecycle_filter if (lifecycle_filter is defined and lifecycle_filter) else '' %}
+{% set lc_counts = lifecycle_counts if (lifecycle_counts is defined and lifecycle_counts) else {} %}
 
 <!-- Filter bar -->
 <div class="form-card mb-6">
   <div class="flex flex-wrap gap-4 items-center">
     <span class="text-muted small font-semibold">STATUS</span>
     {% for s, label in [('open','Open'),('patched','Patched'),('accepted_risk','Accepted Risk'),('false_positive','False Positive'),('confirmed','Confirmed'),('unverified','Unverified'),('not_exploitable','Not Exploitable'),('all','All')] %}
-    <a href="{{ url_for('vulns.tickets') }}?status={{ s }}{% if sev_filter %}&severity={{ sev_filter }}{% endif %}"
+    <a href="{{ url_for('vulns.tickets', status=s, severity=sev_filter or None, lifecycle=lc_filter or None) }}"
        class="btn btn-sm {% if status_filter == s %}btn-primary{% else %}btn-outline-secondary{% endif %}">
       {{ label }}
     </a>
     {% endfor %}
     <span class="text-muted small font-semibold ms-4">SEVERITY</span>
     {% for sev in ['critical','high','medium','low'] %}
-    <a href="{{ url_for('vulns.tickets') }}?status={{ status_filter }}&severity={% if sev_filter == sev %}{% else %}{{ sev }}{% endif %}"
+    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=(None if sev_filter == sev else sev), lifecycle=lc_filter or None) }}"
        class="btn btn-sm {% if sev_filter == sev %}btn-primary{% else %}btn-outline-secondary{% endif %}">
       {{ sev | title }}
     </a>
     {% endfor %}
     {% if sev_filter %}
-    <a href="{{ url_for('vulns.tickets') }}?status={{ status_filter }}" class="btn btn-sm btn-outline-secondary">
+    <a href="{{ url_for('vulns.tickets', status=status_filter, lifecycle=lc_filter or None) }}" class="btn btn-sm btn-outline-secondary">
+      <i class="bi bi-x"></i> Clear
+    </a>
+    {% endif %}
+  </div>
+  <div class="flex flex-wrap gap-4 items-center mt-3" id="lifecycle-filter">
+    <span class="text-muted small font-semibold">LIFECYCLE</span>
+    {#- Each chip moves the status filter to one where its tickets can appear:
+        fix verified = patched; resurfaced / rescan verified = still open. -#}
+    {% for key, label, color, icon, statuses, fallback in [
+        ('resurfaced',      'Resurfaced',      '#c2410c', 'arrow-counterclockwise', ('open','all','unverified','confirmed'), 'open'),
+        ('fix_verified',    'Fix verified',    '#15803d', 'patch-check',            ('patched','all'),                       'patched'),
+        ('rescan_verified', 'Rescan verified', '#13798c', 'check2-circle',          ('open','all','unverified','confirmed'), 'open')] %}
+    {% set active = lc_filter == key %}
+    {% set chip_status = status_filter if status_filter in statuses else fallback %}
+    <a href="{{ url_for('vulns.tickets', status=status_filter if active else chip_status, severity=sev_filter or None, lifecycle=None if active else key) }}"
+       class="btn btn-sm lc-chip {% if active %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+       data-lifecycle="{{ key }}" {% if active %}aria-pressed="true"{% endif %}
+       title="{% if active %}Remove this filter{% else %}Show only {{ label | lower }} tickets{% endif %}">
+      <i class="bi bi-{{ icon }} me-1"{% if not active %} style="color:{{ color }}"{% endif %}></i>{{ label }}
+      <span class="badge ms-1" style="font-size:0.6rem;{% if active %}background:#fff;color:#0b2a4f{% else %}background:{{ color }};color:#fff{% endif %}">{{ lc_counts.get(key, 0) }}</span>
+    </a>
+    {% endfor %}
+    {% if lc_filter %}
+    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=sev_filter or None) }}" class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-x"></i> Clear
     </a>
     {% endif %}
@@ -108,12 +141,7 @@
              class="badge bg-danger text-white no-underline" style="font-size:0.65rem;white-space:nowrap">{{ t.cve_id }}</a>
           {{ vb.verification_badge(t.scan_result, block=True) }}
           {% set enr = enrichments.get(t.cve_id) %}
-          {% if enr and enr.kev_listed %}
-          <span class="badge bg-warning text-dark no-underline block mt-1" style="font-size:0.6rem;white-space:nowrap"
-                title="CISA Known Exploited Vulnerabilities catalog — confirmed active exploitation in the wild">
-            <i class="bi bi-exclamation-triangle-fill me-1"></i>KEV{% if enr.kev_ransomware %} / Ransomware{% endif %}
-          </span>
-          {% endif %}
+          {{ tc.kev_badge(t, kev=(enr.kev_listed if enr else none), ransomware=(enr and enr.kev_ransomware)) }}
           {% else %}<span class="text-muted small">—</span>{% endif %}
         </td>
         <td class="small">
@@ -127,6 +155,7 @@
           <span class="badge-status status-{{ t.status }}" id="status-{{ t.id }}">
             {{ t.status | replace('_', ' ') | upper }}
           </span>
+          {{ tc.lifecycle_badges(t) }}
           {% if t.risk_entry %}
           <a href="{{ url_for('grc.risks') }}?status=accepted#risk-row-{{ t.risk_entry.id }}"
              class="badge bg-info bg-opacity-20 text-info no-underline block mt-1" style="font-size:0.6rem">

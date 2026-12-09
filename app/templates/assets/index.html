@@ -101,6 +101,10 @@
   {% endif %}
 </div>
 {% else %}
+{#- Asset criticality (spec 03+04) scales the SLA of findings on the asset. -#}
+{% set has_crit = (assets | first).criticality is defined %}
+{% set crit_styles = {'critical': 'background:#c62828;color:#fff', 'high': 'background:#b45309;color:#fff',
+                      'medium': 'background:rgba(11,42,79,0.08);color:#0b2a4f', 'low': 'background:rgba(11,42,79,0.04);color:#475569'} %}
 <div class="data-table">
   <table class="table table-dark table-hover mb-0" id="assets-table">
     <thead>
@@ -110,6 +114,7 @@
         <th>Network</th>
         <th>OS</th>
         <th>Tags</th>
+        {% if has_crit %}<th title="Scales the SLA of this asset's findings (see SLA Policy)">Criticality</th>{% endif %}
         <th class="text-center">Open Vulns</th>
         <th>Last Seen</th>
         <th>Notes</th>
@@ -175,6 +180,24 @@
             {% endif %}
           </div>
         </td>
+        {% if has_crit %}
+        {% set crit = a.criticality or 'medium' %}
+        <td id="crit-{{ a.id }}">
+          {% if current_user.is_admin %}
+          {% set _ro = license_status is defined and license_status and license_status.read_only %}
+          <select class="form-select form-select-sm crit-select" data-asset-id="{{ a.id }}" data-current="{{ crit }}"
+                  {% if _ro %}disabled title="License is read-only. Install a renewed license to change criticality."{% endif %}
+                  aria-label="Criticality of {{ a.ip_address }}" style="font-size:0.75rem;width:auto;min-width:96px;max-width:120px;padding-top:0.1rem;padding-bottom:0.1rem">
+            {% for c in ['critical', 'high', 'medium', 'low'] %}
+            <option value="{{ c }}"{% if c == crit %} selected{% endif %}>{{ c | title }}</option>
+            {% endfor %}
+          </select>
+          <div class="crit-status" id="crit-status-{{ a.id }}" role="status" style="font-size:0.65rem;color:#64748b"></div>
+          {% else %}
+          <span class="badge crit-badge" style="{{ crit_styles.get(crit, crit_styles.medium) }};font-size:0.65rem">{{ crit | title }}</span>
+          {% endif %}
+        </td>
+        {% endif %}
         <td class="text-center">
           {% if vuln_count and a.target_id %}
           <a href="{{ url_for('vulns.device', target_id=a.target_id, host=a.ip_address) }}"
@@ -196,8 +219,10 @@
         </td>
         <td>
           <div class="flex gap-1">
-            <button class="btn btn-sm btn-outline-secondary py-0 px-2"
-                    onclick="editNotes({{ a.id }}, `{{ (a.notes or '') | replace('`','\\`') }}`)"
+            {#- Notes travel as an escaped data-* attribute, never inside JS source. -#}
+            <button class="btn btn-sm btn-outline-secondary py-0 px-2" id="notes-btn-{{ a.id }}"
+                    data-notes="{{ a.notes or '' }}"
+                    onclick="editNotes({{ a.id }}, this.dataset.notes)"
                     title="Edit notes">
               <i class="bi bi-pencil"></i>
             </button>
@@ -339,6 +364,9 @@
 {% endblock %}
 
 {% block scripts %}
+{% if current_user.is_admin %}
+<script src="{{ url_for('static', filename='js/asset_criticality.js') }}"></script>
+{% endif %}
 <script>
 const hnModal    = new bootstrap.Modal(document.getElementById('hostnameModal'));
 const notesModal = new bootstrap.Modal(document.getElementById('notesModal'));
@@ -410,6 +438,8 @@ async function saveNotes() {
   const data = await res.json();
   if (!data.ok) return;
   document.getElementById(`notes-display-${id}`).textContent = notes;
+  const btn = document.getElementById(`notes-btn-${id}`);
+  if (btn) btn.dataset.notes = notes;   // reopening shows the saved text
   notesModal.hide();
 }
 

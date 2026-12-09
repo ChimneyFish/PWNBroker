@@ -17,10 +17,18 @@ results are never skipped.
 import logging
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 from .extensions import db
-from .models import VulnTicket, ScanResult, VulnSyncState, _SLA_DAYS
+from .models import VulnTicket, ScanResult, VulnSyncState
+from .sla import compute_sla, recompute_sla_due
+from .vuln_lifecycle import finding_key
+
+
+def _vuln_key(cve_id, title):
+    """Dedup key of a vulnerability on a device: the CVE, else the title
+    (NSE titles without their verdict, so a verdict flip is the same one)."""
+    return cve_id or finding_key(title) or ""
 
 log = logging.getLogger(__name__)
 
@@ -61,24 +69,23 @@ def _note(t, text):
 _PROOF_RANK = {"unconfirmed": 1, "installed": 2, "confirmed": 3}
 
 
-# Due dates (spec 02b). A due date a person picked (due_date_source ==
+# Due dates (spec 02b + 04). A due date a person picked (due_date_source ==
 # "manual") is never recomputed by automation: every SLA recompute goes
-# through _recompute_sla_due. Only a reopen of a closed ticket (a new
-# remediation cycle) resets it, via _reopen_due. Feature #4 (configurable
-# SLA) must keep routing its recomputes through _recompute_sla_due so manual
-# dates keep winning.
+# through app.sla.recompute_sla_due, which skips manual dates. Only a reopen
+# of a closed ticket (a new remediation cycle) resets it, via _reopen_due.
+# The SLA itself (days, asset criticality, KEV) is app.sla.compute_sla.
 
-def _recompute_sla_due(t, opened, sla):
-    """Set the SLA due date unless a person set this ticket's date."""
-    if t.due_date_source != "manual":
-        t.due_date = opened + timedelta(days=sla)
+def _recompute_sla_due(t, opened):
+    """Set the policy SLA due date from `opened` unless a person set this
+    ticket's date (then nothing changes)."""
+    recompute_sla_due(t, opened_at=opened)
 
 
-def _reopen_due(t, now, sla):
-    """Closed ticket reopened: new cycle, so back to the SLA date. A manual
-    date is cleared and noted."""
+def _reopen_due(t, now):
+    """Closed ticket reopened: new cycle, so back to the policy SLA date
+    from now. A manual date is cleared and noted."""
     was_manual = t.due_date_source == "manual"
-    t.opened_at, t.sla_days = now, sla
+    t.opened_at = now
     t.reset_due_date_to_sla()
     if was_manual:
         _note(t, "Due date reset to SLA on reopen")
@@ -98,23 +105,21 @@ def _apply_newer_evidence(t, r, now):
         # moves — unverified findings are open tickets now.
         if t.status != "unverified":
             return False
-        sla = _SLA_DAYS.get(r.severity, 90)
         t.status, t.scan_result_id = "open", r.id
-        t.sla_days = sla
-        _recompute_sla_due(t, t.opened_at or now, sla)
+        _recompute_sla_due(t, t.opened_at or now)
         return True
     new = _proof_status(r)
     why = ("a scan confirmed this is exploitable on the live service"
            if r.verification_status == "confirmed" else
            "the host's installed package is the vulnerable version with no vendor fix")
     if new == "open" and t.status in ("unverified", "not_exploitable"):
-        sla = _SLA_DAYS.get(r.severity, 90)
         if t.status == "not_exploitable":
-            _reopen_due(t, now, sla)   # closed ticket reopened: new cycle
+            _reopen_due(t, now)   # closed ticket reopened: new cycle
+            t.rescan_verdict = t.rescan_verdict_scan_id = None
         else:
             # Legacy "unverified" was never closed: keep a manual date.
-            t.opened_at, t.sla_days = now, sla
-            _recompute_sla_due(t, now, sla)
+            t.opened_at = now
+            _recompute_sla_due(t, now)
         t.status, t.scan_result_id = "open", r.id
         t.patched_at = None
         _note(t, f"Reopened: {why}.")
@@ -125,6 +130,8 @@ def _apply_newer_evidence(t, r, now):
         # Stronger proof for a ticket already being worked: point it at the
         # finding that carries the proof, so its label (Exploitable/Confirmed) shows.
         t.scan_result_id = r.id
+        if r.title and t.title != r.title and finding_key(t.title) == finding_key(r.title):
+            t.title = r.title   # NSE "possibly" → "confirmed vulnerable"
         _note(t, f"Verified: {why}.")
         return True
     if new == "not_exploitable" and t.status == "unverified":
@@ -135,14 +142,10 @@ def _apply_newer_evidence(t, r, now):
             and t.scan_result and t.scan_result.is_inferred):
         # In-progress tickets are closed by hand only: note the verdict, keep
         # the status (and the linked evidence). One note per scan.
-        from .routes.assets import _has_auto_note
+        from .vuln_lifecycle import record_rescan_verdict
         text = (f"Ruled out (not exploitable) in scan #{r.scan_id} "
                 "— review and close by hand")
-        if _has_auto_note(t, text):
-            return False
-        ts = now.strftime("%Y-%m-%d %H:%M")
-        t.notes = f"[{ts} auto] {text}\n{t.notes or ''}".strip()
-        return True
+        return record_rescan_verdict(t, r.scan_id, "ruled_out", text, now)
     if (new == "not_exploitable" and t.status == "open"
             and t.scan_result and t.scan_result.is_inferred):
         t.status, t.scan_result_id = "not_exploitable", r.id
@@ -178,10 +181,16 @@ def _reopen_if_redetected(t, r, now):
         linked = t.scan_result
         if linked is None or linked.scan_id is None or r.scan_id <= linked.scan_id:
             return False
-    sla = _SLA_DAYS.get(r.severity, 90)
     t.status, t.scan_result_id = "open", r.id
-    _reopen_due(t, now, sla)
+    _reopen_due(t, now)
     t.patched_at = None
+    t.fixed_by_scan_id = None
+    t.rescan_verdict = t.rescan_verdict_scan_id = None   # new cycle
+    # Resurfaced (spec 03 A2): counted from the upgrade on (no backfill from
+    # older "Re-detected" notes). The vuln.resurfaced audit entry is written
+    # by _sync_pass after its commit.
+    t.resurfaced_count = (t.resurfaced_count or 0) + 1
+    t.last_resurfaced_at = now
     ts = now.strftime("%Y-%m-%d %H:%M")
     t.notes = f"[{ts} auto] Re-detected in scan #{r.scan_id}\n{t.notes or ''}".strip()
     return True
@@ -202,7 +211,7 @@ def _sync_pass():
 
     by_key = {}   # (target, host, vuln-key) → ticket (dedup)
     for t in VulnTicket.query.all():
-        by_key.setdefault((t.target_id, t.host_ip or "", t.cve_id or t.title or ""), t)
+        by_key.setdefault((t.target_id, t.host_ip or "", _vuln_key(t.cve_id, t.title)), t)
 
     # One verdict per (device, vuln, scan): the same CVE can be reported on
     # several ports of a host — proven on any port means exploitable; ruled
@@ -220,7 +229,7 @@ def _sync_pass():
         scan = r.scan
         if not scan or not scan.target_id:
             continue
-        key = (scan.target_id, r.host or "", r.cve_id or r.title or "")
+        key = (scan.target_id, r.host or "", _vuln_key(r.cve_id, r.title))
         groups.setdefault((key, r.scan_id), []).append(r)
 
     def representative(rs):
@@ -255,10 +264,10 @@ def _sync_pass():
             continue
 
         status = _proof_status(r)
-        sla    = _SLA_DAYS.get(r.severity, 90)
         opened = scan.completed_at or scan.created_at or now
         if opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
+        sla = compute_sla(r.severity, r.cve_id, r.host or "", scan.target_id, opened)
         t = VulnTicket(
             scan_result_id = r.id,
             target_id      = scan.target_id,
@@ -272,8 +281,9 @@ def _sync_pass():
             remediation    = r.remediation,
             scan_type      = "dependency" if scan.scan_type == "osv" else "host",
             status         = status,
-            sla_days       = sla,
-            due_date       = opened + timedelta(days=sla),
+            sla_days       = sla["days"],
+            sla_reason     = sla["reason"],
+            due_date       = sla["due"],
             opened_at      = opened,
             patched_at     = now if status == "patched" else None,
         )
@@ -308,6 +318,9 @@ def _sync_pass():
                        entity_name=t.cve_id or t.title,
                        detail=f"Patched ticket re-detected in scan #{scan_id} on "
                               f"{t.host_ip or '?'}; reopened")
+            log_action("vuln.resurfaced", entity_type="vuln_ticket", entity_id=t.id,
+                       entity_name=t.cve_id or t.title,
+                       detail=f"scan #{scan_id} (resurfaced ×{t.resurfaced_count or 0})")
 
     return {"created": len(created_ids), "updated": len(updated_ids), "reopened": n_reopened}
 

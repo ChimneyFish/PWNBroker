@@ -91,16 +91,30 @@
     <div><span class="text-muted">SSH:</span> {{ target.ssh_username }}@{{ host_filter or target.host }}</div>
     {% endif %}
     <div><span class="text-muted">Total Scans:</span> {{ target.scans.count() }}</div>
+    {#- Asset criticality (spec 03+04) scales this device's SLA; needs `asset` in context. -#}
+    {% if asset is defined and asset and asset.criticality is defined %}
+    {% set _crit = asset.criticality or 'medium' %}
+    <div id="device-criticality"><span class="text-muted">Criticality:</span>
+      <span class="badge crit-badge crit-{{ _crit }}" style="{{ {'critical':'background:#c62828;color:#fff','high':'background:#b45309;color:#fff','medium':'background:rgba(11,42,79,0.08);color:#0b2a4f','low':'background:rgba(11,42,79,0.04);color:#475569'}.get(_crit, 'background:rgba(11,42,79,0.08);color:#0b2a4f') }}">{{ _crit | title }}</span>
+      <a href="{{ url_for('assets.index') }}#asset-row-{{ asset.id }}" class="small ms-1">change</a>
+    </div>
+    {% endif %}
   </div>
 </div>
 
-<!-- SLA legend -->
-<div class="flex gap-4 mb-4 small text-muted items-center">
+{# SLA legend: base days from the SLA policy when the route passes `sla_policy`
+   (spec 03+04), otherwise the built-in defaults (which equal the policy defaults). #}
+{% set _pol = sla_policy if (sla_policy is defined and sla_policy) else none %}
+<div class="flex flex-wrap gap-4 mb-4 small text-muted items-center" id="sla-legend">
   <span class="font-semibold">SLA:</span>
-  <span><span class="badge bg-secondary me-1">Critical</span>1 day</span>
-  <span><span class="badge bg-secondary me-1">High</span>7 days</span>
-  <span><span class="badge bg-secondary me-1">Medium</span>30 days</span>
-  <span><span class="badge bg-secondary me-1">Low</span>90 days</span>
+  {% for sev, dflt in [('critical', 1), ('high', 7), ('medium', 30), ('low', 90)] %}
+  {% set d = (_pol['days_' ~ sev] if _pol else dflt) %}
+  <span><span class="badge bg-secondary me-1">{{ sev | title }}</span>{{ d }} day{{ 's' if d != 1 }}</span>
+  {% endfor %}
+  <span class="text-muted" style="font-size:0.7rem">before asset criticality and KEV adjustments</span>
+  {% if current_user.is_admin %}
+  <a href="{{ url_for('vulns.sla_policy') }}" class="small ms-auto"><i class="bi bi-sliders me-1"></i>SLA Policy</a>
+  {% endif %}
 </div>
 
 <!-- Tickets table -->
@@ -155,6 +169,7 @@
           <a href="https://nvd.nist.gov/vuln/detail/{{ t.cve_id }}" target="_blank"
              class="badge bg-danger text-white no-underline" style="font-size:0.65rem;white-space:nowrap">{{ t.cve_id }}</a>
           {{ vb.verification_badge(t.scan_result, block=True) }}
+          {{ tc.kev_badge(t, kev=((t.cve_id in kev_cves) if (kev_cves is defined and kev_cves is not none) else none)) }}
           {% else %}<span class="text-muted">—</span>{% endif %}
           {{ vb.evidence_details(t.scan_result) }}
         </td>
@@ -163,6 +178,7 @@
           <span class="badge-status status-{{ t.status }}" id="status-{{ t.id }}">
             {{ t.status | replace('_',' ') | upper }}
           </span>
+          {{ tc.lifecycle_badges(t) }}
           {% if t.risk_entry %}
           <a href="{{ url_for('grc.risks') }}?status=accepted#risk-row-{{ t.risk_entry.id }}"
              class="badge bg-info bg-opacity-20 text-info no-underline block mt-1" style="font-size:0.6rem" id="risk-link-{{ t.id }}">

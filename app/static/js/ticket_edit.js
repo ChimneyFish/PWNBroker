@@ -40,14 +40,15 @@
   }
 
   function renderDueHint() {
-    const sla = cur.slaDue;
+    // "2026-12-20, High · 7d": the SLA policy's reason, when the server sent one.
+    const sla = cur.slaDue && cur.slaReason ? `${cur.slaDue}, ${cur.slaReason}` : cur.slaDue;
     let hint;
     if (resetDue) hint = sla ? `Will reset to the SLA default (${sla}) on save.` : 'Will reset to the SLA default on save.';
     else if (assigning()) hint = 'Pick the due date for this assignment' + (sla ? ` (SLA default: ${sla}).` : '.');
     else if (cur.source === 'manual') hint = 'Set manually' + (sla ? ` (SLA default: ${sla}).` : '.');
     else hint = sla ? `SLA default: ${sla}` : 'No SLA default for this ticket.';
     hintEl.textContent = hint;
-    resetBtn.textContent = sla ? `Reset to SLA (${sla})` : 'Reset to SLA';
+    resetBtn.textContent = cur.slaDue ? `Reset to SLA (${cur.slaDue})` : 'Reset to SLA';
     resetBtn.style.display = (cur.source === 'manual' && !resetDue) ? '' : 'none';
   }
 
@@ -56,7 +57,7 @@
     cur = {
       btn, id: d.ticketId, status: d.status, assignee: d.assignee || '',
       due: d.due || '', source: d.dueSource || 'sla', slaDue: d.slaDue || '',
-      slaDays: d.slaDays || '', fixed: d.dueFixed === '1',
+      slaDays: d.slaDays || '', slaReason: d.slaReason || '', fixed: d.dueFixed === '1',
     };
     resetDue = false;
     statusEl.value = cur.status;
@@ -161,6 +162,8 @@
 
   function updateRow(data, dueSent) {
     const id = cur.id;
+    // A reset to SLA can change the policy days (asset criticality, KEV).
+    if (data.sla_days != null) cur.slaDays = String(data.sla_days);
     const row = $(`row-${id}`);
     if (row) {
       row.style.borderLeft = data.sla_status === 'overdue' ? '3px solid var(--critical)'
@@ -189,7 +192,15 @@
               : `<div class="due-set-by" style="font-size:0.65rem;color:#64748b" title="Set just now">set by ${escHtml(modalEl.dataset.currentUser)}</div>`;
           }
         }
-        dueCell.innerHTML = `<span class="due-date"${color ? ` style="${color}"` : ''}>${escHtml(data.due_date)}</span>${setBy}`;
+        // SLA policy reason (spec 03+04): subtitle for SLA dates, tooltip for manual ones.
+        const reason = data.sla_reason !== undefined ? (data.sla_reason || '') : cur.slaReason;
+        let reasonHtml = '', dateTitle = '';
+        if (reason && data.due_date_source === 'manual') {
+          dateTitle = ` title="SLA policy would give: ${escHtml(reason)}"`;
+        } else if (reason) {
+          reasonHtml = `<div class="sla-reason" style="font-size:0.65rem;color:#64748b" title="SLA policy: ${escHtml(reason)}">${escHtml(reason)}</div>`;
+        }
+        dueCell.innerHTML = `<span class="due-date"${color ? ` style="${color}"` : ''}${dateTitle}>${escHtml(data.due_date)}</span>${setBy}${reasonHtml}`;
       }
     }
     const assigneeCell = $(`assignee-${id}`);
@@ -204,5 +215,7 @@
     d.assignee = assigneeEl.value;
     d.due = data.due_date || '';
     d.dueSource = data.due_date_source || 'sla';
+    if (data.sla_reason !== undefined) d.slaReason = data.sla_reason || '';
+    d.slaDays = cur.slaDays;
   }
 })();

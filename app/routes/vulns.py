@@ -113,9 +113,29 @@ def index():
                            **_sync_context())
 
 
+def _mark_kev(tickets):
+    """One query for the whole list: sets each ticket's is_kev and returns
+    the set of KEV-listed CVE ids (template context `kev_cves`)."""
+    from ..sla import kev_cve_set
+    kev = kev_cve_set(t.cve_id for t in tickets)
+    for t in tickets:
+        t._kev_flag = bool(t.cve_id and t.cve_id in kev)
+    return kev
+
+
+def _device_asset(host_ip, target_id):
+    """The Asset for a device page: same IP, preferring the same target."""
+    from ..models import Asset
+    if not host_ip:
+        return None
+    rows = Asset.query.filter_by(ip_address=host_ip).order_by(Asset.id).all()
+    return next((a for a in rows if a.target_id == target_id), rows[0] if rows else None)
+
+
 @vulns_bp.route("/device/<int:target_id>")
 @login_required
 def device(target_id):
+    from ..sla import get_sla_policy
     target      = Target.query.get_or_404(target_id)
     host_filter = request.args.get("host", "").strip()
     q           = VulnTicket.query.filter_by(target_id=target_id)
@@ -126,7 +146,33 @@ def device(target_id):
     return render_template("vulns/device.html",
                            target=target, tickets=tickets, users=users,
                            host_filter=host_filter,
+                           kev_cves=_mark_kev(tickets),
+                           asset=_device_asset(host_filter or target.host, target_id),
+                           sla_policy=get_sla_policy(),
                            **_sync_context())
+
+
+# ?lifecycle= values → the VulnTicket property that decides membership.
+# "resurfaced" means currently resurfaced: reopened by re-detection and not
+# closed again (is_resurfaced), matching lifecycle_counts["resurfaced"].
+LIFECYCLE_FILTERS = ("resurfaced", "fix_verified", "rescan_verified")
+
+
+def _lifecycle_counts():
+    """{"resurfaced", "fix_verified", "rescan_verified"}: totals over all
+    tickets (independent of the other filters)."""
+    from sqlalchemy import func
+    resurfaced = (db.session.query(func.count(VulnTicket.id))
+                  .filter(VulnTicket.resurfaced_count > 0,
+                          VulnTicket.status.in_(["open", "in_progress"])).scalar())
+    fix_verified = (db.session.query(func.count(VulnTicket.id))
+                    .filter(VulnTicket.status == "patched",
+                            VulnTicket.fixed_by_scan_id.isnot(None)).scalar())
+    rescan = (db.session.query(func.count(VulnTicket.id))
+              .filter(VulnTicket.status == "in_progress",
+                      VulnTicket.rescan_verdict == "verified").scalar())
+    return {"resurfaced": resurfaced or 0, "fix_verified": fix_verified or 0,
+            "rescan_verified": rescan or 0}
 
 
 @vulns_bp.route("/tickets")
@@ -134,6 +180,9 @@ def device(target_id):
 def tickets():
     status_f = request.args.get("status", "open")
     sev_f    = request.args.get("severity", "")
+    life_f   = request.args.get("lifecycle", "").strip()
+    if life_f not in LIFECYCLE_FILTERS:
+        life_f = ""   # unknown value: ignored
 
     q = VulnTicket.query
     if status_f in ("open", "unverified", "confirmed"):
@@ -142,8 +191,20 @@ def tickets():
         q = q.filter_by(status=status_f)
     if sev_f:
         q = q.filter_by(severity=sev_f)
+    # Lifecycle filter (spec 03 A3), combined with the filters above. The SQL
+    # part narrows; the model property is the final word.
+    if life_f == "resurfaced":
+        q = q.filter(VulnTicket.resurfaced_count > 0)
+    elif life_f == "fix_verified":
+        q = q.filter(VulnTicket.status == "patched", VulnTicket.fixed_by_scan_id.isnot(None))
+    elif life_f == "rescan_verified":
+        q = q.filter(VulnTicket.status == "in_progress",
+                     VulnTicket.rescan_verdict == "verified")
 
     all_tickets = q.order_by(VulnTicket.due_date.asc()).all()
+    if life_f:
+        prop = "is_resurfaced" if life_f == "resurfaced" else life_f
+        all_tickets = [t for t in all_tickets if getattr(t, prop)]
     if status_f == "unverified":
         all_tickets = [t for t in all_tickets if t.is_unverified]
     elif status_f == "confirmed":
@@ -164,6 +225,9 @@ def tickets():
                            sev_filter=sev_f,
                            users=users,
                            enrichments=enrichments,
+                           kev_cves=_mark_kev(all_tickets),
+                           lifecycle_filter=life_f,
+                           lifecycle_counts=_lifecycle_counts(),
                            **_sync_context())
 
 
@@ -292,6 +356,9 @@ def ticket_update(ticket_id):
 
     if new_status and new_status != t.status:
         t.status = new_status
+        # A person changed the status: any "fixed by scan #N" no longer
+        # applies (a person patching it means the fix wasn't scan-verified).
+        t.fixed_by_scan_id = None
         if new_status == "patched" and not t.patched_at:
             t.patched_at = datetime.now(timezone.utc)
         elif new_status != "patched":
@@ -357,6 +424,8 @@ def ticket_update(ticket_id):
         "days_overdue":    t.days_overdue,
         "due_date":        due_str,
         "due_date_source": t.due_date_source or "sla",
+        "sla_reason":      t.sla_reason,
+        "sla_days":        t.sla_days,
         "due_date_set_by": t.due_date_setter.username if t.due_date_setter else None,
         "due_date_set_at": (t.due_date_set_at.replace(tzinfo=t.due_date_set_at.tzinfo or timezone.utc)
                             .astimezone(tz).strftime("%Y-%m-%d %H:%M")
@@ -427,3 +496,127 @@ def reverify():
     log_action("vuln.reverify", entity_type="vuln_ticket", entity_name=f"{len(ids)} findings")
     flash(f"Verifying {len(ids)} unverified findings against the live services…", "info")
     return redirect(url_for("vulns.index"))
+
+
+# ── SLA policy (spec 04 B5) ─────────────────────────────────────────────────
+# Its own page, not /settings: saving settings rewrites NTP.
+
+def _policy_errors(src):
+    """Validate the posted policy. Returns (values, errors); values is only
+    complete when errors is empty. Every number is required."""
+    from ..sla import SEVERITIES, CRITICALITIES, DAYS_RANGE, PCT_RANGE, KEV_DAYS_RANGE
+    bounds = {**{f"days_{s}": DAYS_RANGE for s in SEVERITIES},
+              **{f"crit_pct_{c}": PCT_RANGE for c in CRITICALITIES},
+              "kev_days": KEV_DAYS_RANGE}
+    values, errors = {}, {}
+    for field, (lo, hi) in bounds.items():
+        raw = src.get(field)
+        raw = "" if raw is None else str(raw).strip()
+        # isascii: "²".isdigit() is True but int("²") fails.
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 6:
+            errors[field] = f"Enter a whole number from {lo} to {hi}."
+            continue
+        n = int(raw)
+        if not lo <= n <= hi:
+            errors[field] = f"Must be between {lo} and {hi}."
+            continue
+        values[field] = n
+    for field in ("kev_enabled", "kev_use_cisa_due"):
+        raw = src.get(field)
+        if isinstance(raw, bool):
+            values[field] = raw
+        else:
+            values[field] = str(raw or "").strip().lower() in ("1", "on", "true", "yes")
+    return values, errors
+
+
+def _kev_listed_open_count():
+    from sqlalchemy import func
+    return (db.session.query(func.count(VulnTicket.id))
+            .join(CVEEnrichment, CVEEnrichment.cve_id == VulnTicket.cve_id)
+            .filter(VulnTicket.status.in_(["open", "in_progress"]),
+                    CVEEnrichment.kev_listed.is_(True))
+            .scalar()) or 0
+
+
+def _render_policy(policy, errors=None, recomputed=None, status=200):
+    return render_template("vulns/sla_policy.html",
+                           policy=policy, errors=errors or {},
+                           kev_listed_open_count=_kev_listed_open_count(),
+                           recomputed=recomputed), status
+
+
+@vulns_bp.route("/sla-policy", methods=["GET", "POST"])
+@login_required
+def sla_policy():
+    """Admin only (403 otherwise, also for GET). GET ?preview=1&<fields>:
+    JSON {"ok", "would_change"} — how many active, non-manual tickets the
+    given values would move. POST saves, recomputes every open/in_progress
+    ticket without a manual date and reports how many changed."""
+    from ..sla import (get_sla_policy, policy_snapshot, policy_from_values,
+                       preview_changes, recompute_tickets, active_tickets_query,
+                       POLICY_FIELDS)
+    from .decorators import _wants_json
+    from ..audit import log_action
+    if not current_user.is_admin:
+        if _wants_json() or request.args.get("preview") == "1":
+            return jsonify(ok=False, error="Admin privileges required."), 403
+        from flask import abort
+        abort(403)
+
+    policy = get_sla_policy()
+
+    if request.method == "GET":
+        if request.args.get("preview") == "1":
+            values, errors = _policy_errors(request.args)
+            if errors:
+                return jsonify(ok=False, errors=errors), 400
+            return jsonify(ok=True, would_change=preview_changes(policy_from_values(values)))
+        return _render_policy(policy)
+
+    src = request.get_json(silent=True) if request.is_json else request.form
+    if request.is_json and not isinstance(src, dict):
+        return jsonify(ok=False, error="The JSON body must be an object."), 400
+    values, errors = _policy_errors(src or {})
+    if errors:
+        if _wants_json():
+            return jsonify(ok=False, errors=errors), 400
+        # Re-render with what was posted so the form keeps the input.
+        shown = policy_from_values({**policy_snapshot(policy),
+                                    **{f: (src or {}).get(f) for f in POLICY_FIELDS
+                                       if f in errors}, **values,
+                                    "updated_at": policy.updated_at,
+                                    "updated_by": policy.updated_by,
+                                    "updater": policy.updater})
+        return _render_policy(shown, errors=errors, status=400)
+
+    before = policy_snapshot(policy)
+    for f, v in values.items():
+        setattr(policy, f, v)
+    policy.updated_at = datetime.now(timezone.utc)
+    policy.updated_by = current_user.id
+
+    from ..vuln_sync import ticket_write_lock, TicketLockTimeout
+    try:
+        with ticket_write_lock(timeout=30):
+            n = recompute_tickets(active_tickets_query().all(), policy=policy)
+            db.session.commit()
+    except TicketLockTimeout:
+        db.session.rollback()
+        msg = "A ticket sync is running — try saving again in a moment."
+        if _wants_json():
+            return jsonify(ok=False, error=msg), 409
+        flash(msg, "warning")
+        return _render_policy(get_sla_policy(), status=409)
+
+    diff = ", ".join(f"{f} {before[f]}→{values[f]}" for f in POLICY_FIELDS
+                     if before[f] != values[f])
+    log_action("sla.policy_update", entity_type="sla_policy", entity_id=1,
+               entity_name="SLA policy",
+               detail=f"{diff or 'no changes'}; {n} ticket due date(s) recomputed")
+    if _wants_json():
+        return jsonify(ok=True, recomputed=n, policy=policy_snapshot(policy))
+    # Post-redirect-get: the count travels in the flash (recomputed is None
+    # on the GET; the template shows its inline alert only without a flash).
+    flash(f"SLA policy saved. {n} ticket due date{'s' if n != 1 else ''} recomputed.", "success")
+    return redirect(url_for("vulns.sla_policy"))

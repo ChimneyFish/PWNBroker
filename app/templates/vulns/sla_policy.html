@@ -1,0 +1,212 @@
+{% extends "base.html" %}
+{#- SLA policy page (spec 03+04). Frontend owner: Frank. Backend context:
+    policy (SlaPolicy row), errors (dict field -> message), kev_listed_open_count
+    (int), recomputed (int or None after a save). "Preview impact" GETs
+    ?preview=1&<fields> and expects {"ok": true, "would_change": n}.
+    The saved message is the route's flash; the inline alert is only a
+    fallback for a response that sets `recomputed` without flashing.
+    On a 400 the form re-renders with the posted values, not the stored ones.
+    Live examples: static/js/sla_policy.js (the server renders the same numbers
+    first, so the page is correct without JS). -#}
+{% block title %}SLA Policy — PwnBroker{% endblock %}
+{% block page_title %}SLA Policy{% endblock %}
+
+{% block header_actions %}
+<a href="{{ url_for('vulns.tickets') }}" class="btn btn-sm btn-outline-secondary">
+  <i class="bi bi-arrow-left me-1"></i>Tickets
+</a>
+{% endblock %}
+
+{% block content %}
+{% set errs = errors if (errors is defined and errors) else {} %}
+{% set posted = request.method == 'POST' %}
+{% set _ro = license_status is defined and license_status and license_status.read_only %}
+
+{%- macro fval(name) -%}
+  {%- if posted and name in request.form -%}{{ request.form[name] }}{%- else -%}{{ policy[name] }}{%- endif -%}
+{%- endmacro -%}
+{%- macro fint(name) -%}{{ fval(name) | int(0) }}{%- endmacro -%}
+{%- macro checked(name) -%}
+  {%- if (posted and name in request.form) or (not posted and policy[name]) %} checked{% endif -%}
+{%- endmacro -%}
+{%- macro field_err(name) -%}
+  {%- if errs.get(name) %}<div class="invalid-feedback" id="err-{{ name }}">{{ errs[name] }}</div>{% endif -%}
+{%- endmacro -%}
+{#- ceil(base * pct / 100), minimum 1 — same rule as app/sla.py -#}
+{%- macro eff(base, pct) -%}{{ [1, ((base * pct + 99) // 100)] | max }}{%- endmacro -%}
+
+{% if recomputed is defined and recomputed is not none and not get_flashed_messages() %}
+<div class="alert alert-success" role="status" id="sla-recomputed">
+  <span><i class="bi bi-check-circle me-1"></i>Policy saved.
+  {% if recomputed == 0 %}No open ticket's due date changed.
+  {% else %}{{ recomputed }} open ticket{{ 's' if recomputed != 1 }} got a new due date.{% endif %}</span>
+</div>
+{% endif %}
+{% if errs %}
+<div class="alert alert-danger" role="alert" id="sla-errors">
+  <span><i class="bi bi-exclamation-triangle me-1"></i>Nothing was saved. Fix the highlighted field{{ 's' if errs | length != 1 }} below.</span>
+</div>
+{% endif %}
+
+<div class="form-card mb-6 small text-muted" style="background:rgba(11,42,79,0.03)">
+  <i class="bi bi-info-circle me-1" style="color:#13798c"></i>
+  Each ticket's due date is <strong>opened + base days for its severity</strong>, scaled by the
+  <strong>criticality of the asset</strong> it's on (rounded up, at least 1 day), then tightened if the CVE is on
+  CISA's <strong>Known Exploited Vulnerabilities</strong> list. KEV only ever shortens a deadline.
+  Saving recomputes every open and in-progress ticket. <strong>Due dates someone set by hand are never changed.</strong>
+  {% if policy.updated_at %}
+  {% set _who = policy.updater.username if (policy.updater is defined and policy.updater)
+                else (policy.updated_by if policy.updated_by is string else none) %}
+  <div class="mt-2" id="sla-updated">Last changed {{ policy.updated_at | localdt('%Y-%m-%d %H:%M') }}{% if _who %} by {{ _who }}{% endif %}.</div>
+  {% endif %}
+</div>
+
+<form method="POST" action="{{ url_for('vulns.sla_policy') }}" id="sla-policy-form" novalidate>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <fieldset {% if _ro %}disabled{% endif %}>
+  <div class="row g-4">
+
+    <!-- Base days per severity -->
+    <div class="col-lg-6">
+      <div class="form-card h-100">
+        <h5 class="font-bold mb-1"><i class="bi bi-calendar-week me-2" style="color:#13798c"></i>Days to fix, by severity</h5>
+        <p class="text-muted small mb-4">Before asset criticality and KEV. 1 to 3650 days.</p>
+        <div class="row g-3">
+          {% for sev in ['critical', 'high', 'medium', 'low', 'info'] %}
+          {% set name = 'days_' ~ sev %}
+          <div class="col-sm-6">
+            <label class="form-label" for="{{ name }}"><span class="badge-severity sev-{{ sev }}">{{ sev }}</span></label>
+            <div class="flex items-center gap-2">
+              <input type="number" class="form-control form-control-sm sla-input{% if errs.get(name) %} is-invalid{% endif %}"
+                     id="{{ name }}" name="{{ name }}" value="{{ fval(name) }}" min="1" max="3650" step="1" required
+                     style="max-width:110px"{% if errs.get(name) %} aria-invalid="true" aria-describedby="err-{{ name }}"{% endif %}>
+              <span class="small text-muted">days</span>
+            </div>
+            {{ field_err(name) }}
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+
+    <!-- Asset criticality multipliers -->
+    <div class="col-lg-6">
+      <div class="form-card h-100">
+        <h5 class="font-bold mb-1"><i class="bi bi-hdd-stack me-2" style="color:#13798c"></i>Asset criticality</h5>
+        <p class="text-muted small mb-4">
+          Percent of the base days for findings on an asset of each criticality (10 to 500%).
+          Set criticality per asset on the <a href="{{ url_for('assets.index') }}">Asset Inventory</a>; assets default to Medium.
+        </p>
+        {% for crit in ['critical', 'high', 'medium', 'low'] %}
+        {% set name = 'crit_pct_' ~ crit %}
+        <div class="mb-3">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="form-label mb-0" for="{{ name }}" style="min-width:90px">{{ crit | title }} asset</label>
+            <div class="flex items-center gap-2">
+              <input type="number" class="form-control form-control-sm sla-input{% if errs.get(name) %} is-invalid{% endif %}"
+                     id="{{ name }}" name="{{ name }}" value="{{ fval(name) }}" min="10" max="500" step="1" required
+                     style="max-width:90px"{% if errs.get(name) %} aria-invalid="true" aria-describedby="err-{{ name }}"{% endif %}>
+              <span class="small text-muted">%</span>
+            </div>
+            <span class="small sla-example" data-crit="{{ crit }}" id="ex-{{ crit }}" style="color:#0b2a4f">
+              High on a {{ crit }} asset → <strong class="ex-days">{{ eff(fint('days_high') | int, fint(name) | int) }}</strong> day{{ 's' if eff(fint('days_high') | int, fint(name) | int) | int != 1 }}
+            </span>
+          </div>
+          {{ field_err(name) }}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <!-- KEV -->
+    <div class="col-12">
+      <div class="form-card">
+        <h5 class="font-bold mb-1"><i class="bi bi-exclamation-triangle me-2" style="color:#c62828"></i>Known Exploited Vulnerabilities (CISA KEV)</h5>
+        <p class="text-muted small mb-4">
+          {% set _kc = kev_listed_open_count if (kev_listed_open_count is defined and kev_listed_open_count is not none) else none %}
+          {% if _kc is not none %}
+          <span id="kev-open-count"><strong style="color:#c62828">{{ _kc }}</strong> open ticket{{ 's' if _kc != 1 }} {{ 'have' if _kc != 1 else 'has' }} a KEV-listed CVE.</span>
+          {% endif %}
+          A KEV deadline is the earliest of the normal SLA date, opened + the KEV days, and (optionally) CISA's own due date.
+        </p>
+        <div class="flex flex-wrap items-start gap-6">
+          <div class="form-check">
+            <input class="form-check-input sla-input" type="checkbox" id="kev_enabled" name="kev_enabled" value="1"{{ checked('kev_enabled') }}>
+            <label class="form-check-label" for="kev_enabled">Tighten deadlines for KEV-listed CVEs</label>
+          </div>
+          <div id="kev-options">
+            <div class="flex items-center gap-2">
+              <label class="form-label mb-0" for="kev_days">At most</label>
+              <input type="number" class="form-control form-control-sm sla-input{% if errs.get('kev_days') %} is-invalid{% endif %}"
+                     id="kev_days" name="kev_days" value="{{ fval('kev_days') }}" min="1" max="365" step="1" required
+                     style="max-width:90px"{% if errs.get('kev_days') %} aria-invalid="true" aria-describedby="err-kev_days"{% endif %}>
+              <span class="small text-muted">days (1 to 365)</span>
+            </div>
+            {{ field_err('kev_days') }}
+            <div class="form-check mt-2">
+              <input class="form-check-input" type="checkbox" id="kev_use_cisa_due" name="kev_use_cisa_due" value="1"{{ checked('kev_use_cisa_due') }}>
+              <label class="form-check-label" for="kev_use_cisa_due">Also use CISA's due date when it's earlier</label>
+            </div>
+          </div>
+        </div>
+        {{ field_err('kev_enabled') }}{{ field_err('kev_use_cisa_due') }}
+      </div>
+    </div>
+
+    <!-- Effective days matrix -->
+    <div class="col-12">
+      <div class="form-card">
+        <h5 class="font-bold mb-1"><i class="bi bi-grid-3x3 me-2" style="color:#13798c"></i>Resulting days to fix</h5>
+        <p class="text-muted small mb-4">Updates as you type. <span id="kev-matrix-note">{% if checked('kev_enabled') %}KEV-listed CVEs get at most <strong class="kev-days-echo">{{ fint('kev_days') }}</strong> days, sooner if CISA's due date is earlier.{% endif %}</span></p>
+        <div class="data-table">
+          <table class="table table-dark mb-0" id="sla-matrix">
+            <thead>
+              <tr>
+                <th>Severity</th>
+                {% for crit in ['critical', 'high', 'medium', 'low'] %}<th class="text-center">{{ crit | title }} asset</th>{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for sev in ['critical', 'high', 'medium', 'low', 'info'] %}
+              <tr>
+                <td><span class="badge-severity sev-{{ sev }}">{{ sev }}</span></td>
+                {% for crit in ['critical', 'high', 'medium', 'low'] %}
+                <td class="text-center font-monospace" data-sev="{{ sev }}" data-crit="{{ crit }}">{{ eff(fint('days_' ~ sev) | int, fint('crit_pct_' ~ crit) | int) }}d</td>
+                {% endfor %}
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+  </div>
+  </fieldset>
+
+  <div class="flex flex-wrap items-center gap-3 mt-6">
+    {% if _ro %}
+    {#- .btn:disabled has pointer-events:none, so the tooltip lives on a wrapper. -#}
+    <span class="inline-block" title="License is read-only. Install a renewed license to change the SLA policy.">
+      <button type="button" class="btn btn-primary" disabled id="sla-save">
+        <i class="bi bi-save me-1"></i>Save and recompute due dates
+      </button>
+    </span>
+    {% else %}
+    <button type="submit" class="btn btn-primary" id="sla-save">
+      <i class="bi bi-save me-1"></i>Save and recompute due dates
+    </button>
+    <button type="button" class="btn btn-outline-secondary" id="sla-preview"
+            data-preview-url="{{ url_for('vulns.sla_policy', preview=1) }}">
+      <i class="bi bi-eye me-1"></i>Preview impact
+    </button>
+    <span class="small" id="sla-preview-result" role="status" style="color:#0b2a4f"></span>
+    {% endif %}
+    <a href="{{ url_for('vulns.tickets') }}" class="btn btn-outline-secondary ms-auto">Cancel</a>
+  </div>
+</form>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/sla_policy.js') }}"></script>
+{% endblock %}
