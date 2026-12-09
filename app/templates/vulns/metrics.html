@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+{#- Remediation metrics page (spec 06). Frontend owner: Frank.
+    Context (GET /vulns/metrics contract): range_days, severity_filter,
+    generated_at, metrics, prev_metrics, by_severity, trend, partial_history,
+    snapshot_since, history_partial_before (date the partial-history banner
+    names; falls back to snapshot_since).
+
+    Keys read from `metrics` / `prev_metrics` (remediation_metrics dict). The
+    spec names the figures but not the keys, so these are the names the page
+    expects (a few aliases are accepted):
+      n, mttr, median                     overall closures (days, 0.1 rounded)
+      adherence (0-100), adherence_n      met_sla true / rows with a due date
+      kev_n, kev_mttr, kev_adherence, kev_adherence_n
+      open_overdue                        current backlog past due (not windowed)
+      closed_by_scan, closed_manual       (aliases: by_scan, manual)
+      resurfaced_pct (0-100), resurfaced  (alias: resurfaced_share)
+    Missing keys render as "—"; nothing here divides.
+
+    Charts: static/js/vuln_metrics.js reads #metrics-trend-data (|tojson). -#}
+{% block title %}Remediation Metrics — PwnBroker{% endblock %}
+{% block page_title %}Remediation Metrics{% endblock %}
+
+{% set _base = url_for('vulns.index') ~ 'metrics' %}
+{% set _sev = severity_filter if (severity_filter is defined and severity_filter) else '' %}
+{% set _range = range_days if (range_days is defined and range_days) else 90 %}
+{%- macro qs(r, s) -%}
+  {%- set q = {'range': r} -%}
+  {%- if s %}{% set _ = q.update({'severity': s}) %}{% endif -%}
+  {{- q | urlencode -}}
+{%- endmacro -%}
+
+{% block header_actions %}
+{% if current_user.is_authenticated and current_user.is_admin %}
+<a href="{{ url_for('vulns.sla_policy') }}" class="btn btn-sm btn-outline-secondary"
+   title="Due-date rules: days per severity, asset criticality, KEV">
+  <i class="bi bi-sliders me-1"></i>SLA Policy
+</a>
+{% endif %}
+<a href="{{ url_for('vulns.tickets') }}" class="btn btn-sm btn-outline-secondary">
+  <i class="bi bi-ticket-detailed me-1"></i>Tickets
+</a>
+<a href="{{ _base }}.csv?{{ qs(_range, _sev) }}" class="btn btn-sm btn-outline-secondary" id="metrics-csv-link"
+   title="One row per closed remediation in this window">
+  <i class="bi bi-filetype-csv me-1"></i>Export CSV
+</a>
+{% endblock %}
+
+{% block content %}
+{% set m = metrics if (metrics is defined and metrics) else {} %}
+{% set p = prev_metrics if (prev_metrics is defined and prev_metrics) else {} %}
+{% set rows = by_severity if (by_severity is defined and by_severity) else [] %}
+{% set tr = trend if (trend is defined and trend) else {} %}
+{% set _since = snapshot_since if (snapshot_since is defined and snapshot_since) else none %}
+{% set _partial_before = history_partial_before if (history_partial_before is defined and history_partial_before) else _since %}
+
+{%- macro fdate(d) -%}
+  {%- if d is none -%}—{%- elif d.strftime is defined -%}{{ d.strftime('%Y-%m-%d') }}{%- else -%}{{ d }}{%- endif -%}
+{%- endmacro -%}
+{%- macro num(v, fmt='%.1f', unit='') -%}
+  {%- if v is none or v is undefined -%}—{%- else -%}{{ fmt | format(v) }}{{ unit }}{%- endif -%}
+{%- endmacro -%}
+{#- ▲/▼ against the previous window. better: 'lower' | 'higher' | 'neutral'. -#}
+{%- macro delta(cur, prev, cur_n, prev_n, better='lower', unit='', fmt='%.1f') -%}
+  {%- if cur is not number or prev is not number or not cur_n or not prev_n -%}
+    <span class="kpi-delta" style="color:#64748b">no prior data</span>
+  {%- else -%}
+    {%- set d = cur - prev -%}
+    {%- if d > -0.05 and d < 0.05 -%}
+      <span class="kpi-delta" style="color:#64748b">= same as prev {{ _range }}d</span>
+    {%- else -%}
+      {%- set good = (d < 0) if better == 'lower' else ((d > 0) if better == 'higher' else none) -%}
+      {%- set col = '#475569' if good is none else ('#15803d' if good else '#c62828') -%}
+      <span class="kpi-delta" style="color:{{ col }}"
+            title="{{ 'Better' if good else ('Worse' if good is not none else 'Change') }} than the previous {{ _range }} days ({{ prev }}{{ unit }})">
+        {{ '▲' if d > 0 else '▼' }} {{ fmt | format(d | abs) }}{{ unit }} vs prev {{ _range }}d
+      </span>
+    {%- endif -%}
+  {%- endif -%}
+{%- endmacro -%}
+{#- Sample size beside every figure: "(1 fix)" / "(12 fixes)". -#}
+{%- macro fixes(n) -%}
+  <span class="kpi-count">({{ n or 0 }} fix{{ 'es' if (n or 0) != 1 }})</span>
+{%- endmacro -%}
+{%- macro tile(id, label, value, icon, d, n, sub='') -%}
+  <div class="col-sm-6 col-xl-3">
+    <div class="stat-card kpi-tile" id="kpi-{{ id }}">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <div class="stat-value" style="color:#0b2a4f">{{ value }}{% if n is not none %} {{ fixes(n) }}{% endif %}</div>
+          <div class="stat-label">{{ label }}</div>
+        </div>
+        <div class="stat-icon" style="background:rgba(19,121,140,0.1);color:#13798c"><i class="bi {{ icon }}"></i></div>
+      </div>
+      <div class="kpi-foot">{{ d }}{% if sub %}<div class="kpi-sub">{{ sub }}</div>{% endif %}</div>
+    </div>
+  </div>
+{%- endmacro -%}
+
+{# Normalised figures (n = 0 shows "—" whatever the value says) #}
+{% set n = m.get('n') or 0 %}
+{% set pn = p.get('n') or 0 %}
+{% set adh_n = m.get('adherence_n', n) or 0 %}
+{% set padh_n = p.get('adherence_n', pn) or 0 %}
+{% set kev_n = m.get('kev_n') or 0 %}
+{% set pkev_n = p.get('kev_n') or 0 %}
+{% set kev_adh_n = m.get('kev_adherence_n', kev_n) or 0 %}
+{% set pkev_adh_n = p.get('kev_adherence_n', pkev_n) or 0 %}
+{% set by_scan = m.get('closed_by_scan', m.get('by_scan')) %}
+{% set manual = m.get('closed_manual', m.get('manual')) %}
+{% set res_pct = m.get('resurfaced_pct', m.get('resurfaced_share')) %}
+{% set pres_pct = p.get('resurfaced_pct', p.get('resurfaced_share')) %}
+
+{% if partial_history is defined and partial_history %}
+<div class="alert alert-warning mb-6" role="status" id="metrics-partial">
+  <span><i class="bi bi-hourglass-split me-1"></i>
+  History before {{ fdate(_partial_before) if _partial_before else 'the metrics upgrade' }} is partial.
+  Tickets already patched at upgrade were backfilled from their current dates. Earlier cycles of
+  tickets that resurfaced can't be recovered, so MTTR in this window may be understated.</span>
+</div>
+{% endif %}
+
+<!-- Filter bar -->
+<div class="form-card mb-6" id="metrics-filters">
+  <div class="flex flex-wrap gap-4 items-center">
+    <span class="text-muted small font-semibold">RANGE</span>
+    {% for r in [30, 90, 180, 365] %}
+    <a href="{{ _base }}?{{ qs(r, _sev) }}" data-range="{{ r }}"
+       class="btn btn-sm {% if _range == r %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ r }} days</a>
+    {% endfor %}
+    <span class="text-muted small font-semibold ms-4">SEVERITY</span>
+    <a href="{{ _base }}?{{ qs(_range, '') }}" data-sev="all"
+       class="btn btn-sm {% if not _sev %}btn-primary{% else %}btn-outline-secondary{% endif %}">All</a>
+    {% for s in ['critical','high','medium','low','info'] %}
+    <a href="{{ _base }}?{{ qs(_range, s) }}" data-sev="{{ s }}"
+       class="btn btn-sm {% if _sev == s %}btn-primary{% else %}btn-outline-secondary{% endif %}">{{ s | title }}</a>
+    {% endfor %}
+    <span class="text-muted small ms-auto" id="metrics-generated">
+      Closures in the last {{ _range }} days{% if _sev %}, {{ _sev }} only{% endif %}.
+      {% if generated_at is defined and generated_at %}
+        Generated {% if generated_at.strftime is defined %}{{ generated_at | localdt('%Y-%m-%d %H:%M') }}{% else %}{{ generated_at }}{% endif %}.
+      {% endif %}
+    </span>
+  </div>
+</div>
+
+<!-- KPI tiles -->
+<div class="row g-3 mb-6" id="metrics-kpis">
+  {{ tile('mttr', 'Mean time to remediate', num(m.get('mttr'), unit=' d') if n else '—', 'bi-stopwatch',
+          delta(m.get('mttr'), p.get('mttr'), n, pn, 'lower', ' d') if n else '', n,
+          'Patched tickets only') }}
+  {{ tile('median', 'Median time to remediate', num(m.get('median'), unit=' d') if n else '—', 'bi-distribute-vertical',
+          delta(m.get('median'), p.get('median'), n, pn, 'lower', ' d') if n else '', n,
+          'Less affected by outliers') }}
+  {{ tile('adherence', 'SLA adherence', num(m.get('adherence'), unit='%') if adh_n else '—', 'bi-calendar-check',
+          delta(m.get('adherence'), p.get('adherence'), adh_n, padh_n, 'higher', ' pts') if adh_n else '', adh_n,
+          'Closed on or before the due date') }}
+  {{ tile('open-overdue', 'Open & overdue now',
+          (m.get('open_overdue') if m.get('open_overdue') is not none else '—'), 'bi-alarm',
+          '', none, 'Current backlog past its due date') }}
+  {{ tile('kev-mttr', 'KEV mean time to remediate', num(m.get('kev_mttr'), unit=' d') if kev_n else '—', 'bi-lightning-charge',
+          delta(m.get('kev_mttr'), p.get('kev_mttr'), kev_n, pkev_n, 'lower', ' d') if kev_n else '', kev_n,
+          'CISA Known Exploited Vulnerabilities') }}
+  {{ tile('kev-adherence', 'KEV SLA adherence', num(m.get('kev_adherence'), unit='%') if kev_adh_n else '—', 'bi-shield-check',
+          delta(m.get('kev_adherence'), p.get('kev_adherence'), kev_adh_n, pkev_adh_n, 'higher', ' pts') if kev_adh_n else '', kev_adh_n) }}
+  {{ tile('closed-by', 'Closed by scan / manual',
+          ((by_scan if by_scan is not none else '—') ~ ' / ' ~ (manual if manual is not none else '—')) if n else '—',
+          'bi-arrow-repeat',
+          delta(n, pn, n, pn, 'neutral', ' closed', '%d') if n else '', n,
+          'Scan = a rescan confirmed the fix') }}
+  {{ tile('resurfaced', 'Resurfaced share', num(res_pct, unit='%') if n else '—', 'bi-arrow-counterclockwise',
+          delta(res_pct, pres_pct, n, pn, 'lower', ' pts') if n else '', n,
+          'Closures of tickets that had come back') }}
+</div>
+
+<!-- Per-severity table -->
+<div class="data-table mb-6" id="metrics-by-severity">
+  <div class="px-4 py-3 font-semibold" style="border-bottom:1px solid var(--border-color)">
+    <i class="bi bi-table me-1" style="color:#13798c"></i>By severity
+    <span class="text-muted small font-normal ms-2">Adherence under 80% is shown in red. Counts in brackets are the fixes each figure is based on.</span>
+  </div>
+  {% if rows %}
+  <table class="table table-hover mb-0">
+    <thead>
+      <tr><th>Severity</th><th class="text-end">Closed</th><th class="text-end">MTTR</th><th class="text-end">Median</th>
+          <th class="text-end">SLA adherence</th><th class="text-end">Policy SLA</th></tr>
+    </thead>
+    <tbody>
+    {% for r in rows %}
+      {% set rn = r.n or 0 %}
+      <tr data-sev="{{ r.severity }}">
+        <td><span class="badge-severity sev-{{ r.severity }}">{{ r.severity }}</span></td>
+        <td class="text-end">{{ rn }}</td>
+        <td class="text-end">{{ num(r.mttr, unit=' d') if rn else '—' }} {{ fixes(rn) }}</td>
+        <td class="text-end">{{ num(r.median, unit=' d') if rn else '—' }} {{ fixes(rn) }}</td>
+        <td class="text-end">
+          {% if rn and r.adherence is number %}
+            {% set _bad = r.adherence < 80 %}
+            <span style="color:{{ '#c62828' if _bad else '#15803d' }};font-weight:600"
+                  {% if _bad %}title="Below the 80% target"{% endif %}>{{ num(r.adherence, unit='%') }}</span>
+          {% else %}—{% endif %}
+          {{ fixes(r.adherence_n if r.adherence_n is number else rn) }}
+        </td>
+        <td class="text-end">{% if r.sla_days %}{{ r.sla_days }} d{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="text-center text-muted py-6 small">No severities to show.</div>
+  {% endif %}
+</div>
+
+<!-- Trend charts -->
+{% set _labels = tr.get('labels') or [] %}
+{% set _weekly = tr.get('weekly') or {} %}
+{% set _wlabels = _weekly.get('labels') or [] %}
+{% set _wclosed = (_weekly.get('closed') or []) | select('number') | sum %}
+<div class="row g-3 mb-6" id="metrics-charts">
+  <div class="col-lg-8">
+    <div class="form-card" style="padding:20px 24px">
+      <div class="font-semibold mb-3"><i class="bi bi-layers me-1" style="color:#13798c"></i>Open backlog by severity</div>
+      {% if _labels %}
+      <div class="chart-container" style="height:260px"><canvas id="chart-backlog" aria-label="Open backlog by severity over time" role="img"></canvas></div>
+      {% else %}
+      <div class="metrics-empty" id="trend-empty">
+        <i class="bi bi-graph-up"></i>
+        {% if _since %}
+        Trend lines start on {{ fdate(_since) }}. Backlog history before then was not recorded.
+        {% else %}
+        No daily snapshot yet. The first one is taken within a minute of startup, then every day at 00:05.
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </div>
+  <div class="col-lg-4">
+    <div class="form-card" style="padding:20px 24px">
+      <div class="font-semibold mb-3"><i class="bi bi-alarm me-1" style="color:#c62828"></i>Overdue (open){% if _sev %} · {{ _sev | title }}{% endif %}</div>
+      {% if _labels %}
+      <div class="chart-container" style="height:260px"><canvas id="chart-overdue" aria-label="Overdue open tickets over time" role="img"></canvas></div>
+      {% else %}
+      <div class="metrics-empty"><i class="bi bi-alarm"></i>Starts with the first daily snapshot.</div>
+      {% endif %}
+    </div>
+  </div>
+  <div class="col-12">
+    <div class="form-card" style="padding:20px 24px">
+      <div class="font-semibold mb-3"><i class="bi bi-bar-chart me-1" style="color:#13798c"></i>Weekly closures, MTTR and SLA adherence</div>
+      {% if _wlabels and _wclosed > 0 %}
+      <div class="chart-container" style="height:280px"><canvas id="chart-weekly" aria-label="Weekly closures, MTTR and SLA adherence" role="img"></canvas></div>
+      {% else %}
+      <div class="metrics-empty" id="weekly-empty"><i class="bi bi-bar-chart"></i>No tickets were patched in this window.</div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<script type="application/json" id="metrics-trend-data">{{ {'trend': tr, 'severity': _sev or none} | tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/vuln_metrics.js') }}"></script>
+{% endblock %}

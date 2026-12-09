@@ -4,6 +4,7 @@
 <div class="modal fade" id="editModal" tabindex="-1"
      data-sla-style="{{ 'short' if sla_short else 'long' }}"
      data-current-user="{{ current_user.username }}"
+     data-current-user-id="{{ current_user.id }}"
      data-today="{{ now() | localdt('%Y-%m-%d') }}"
      data-accept-default-days="{{ risk_accept_default_days if risk_accept_default_days is defined else 90 }}"
      data-accept-max-days="{{ risk_accept_max_days if risk_accept_max_days is defined else 365 }}">
@@ -43,6 +44,9 @@
             <span class="text-muted" id="edit-due-hint"></span>
             <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ms-auto" id="edit-due-reset"
                     style="font-size:0.7rem;display:none">Reset to SLA</button>
+          </div>
+          <div class="mt-1" id="edit-due-locked" style="font-size:0.7rem;color:#b45309;display:none">
+            <i class="bi bi-lock me-1"></i>Only someone other than the assignee can change the due date.
           </div>
         </div>
         <div class="mb-4">

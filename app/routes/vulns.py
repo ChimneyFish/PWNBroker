@@ -287,6 +287,28 @@ def ticket_update(ticket_id):
         return jsonify(ok=False, error="A ticket sync is running — try again in a moment."), 409
 
 
+def can_edit_due(t, user=None):
+    """False when `user` (default: current_user) is the ticket's assignee:
+    the assignee can't change the due date they're held to. Also a Jinja
+    global (create_app) for the ticket buttons."""
+    user = user if user is not None else current_user
+    uid = getattr(user, "id", None) if getattr(user, "is_authenticated", False) else None
+    return not (t.assigned_to is not None and uid is not None and t.assigned_to == uid)
+
+
+_DUE_DENIED = "The assignee can't change this ticket's due date."
+
+
+def _deny_due_change(t, what):
+    """403, nothing saved; the refusal is audited."""
+    from ..audit import log_action
+    db.session.rollback()
+    log_action("vuln.due_date_denied", entity_type="vuln_ticket", entity_id=t.id,
+               entity_name=t.vuln_name or t.title,
+               detail=f"Refused {what}: {current_user.username} is (or is becoming) the assignee")
+    return jsonify(ok=False, error=_DUE_DENIED), 403
+
+
 def _ticket_update(ticket_id):
     from ..grc.risk_acceptance import (parse_acceptance_expiry, clear_acceptance,
                                        set_expiry, expiry_day)
@@ -346,16 +368,25 @@ def _ticket_update(ticket_id):
     # Picking the date while assigning someone counts as a manual date, even
     # if it's the prefilled current one.
     assigning = new_assignee is not None and new_assignee.id != t.assigned_to
+    # The ticket's assignee can't move its due date (admins included), nor
+    # can someone assigning it to themselves in this save. Posting the
+    # current date back (the modal always does) is a no-op, not a refusal.
+    due_locked = not can_edit_due(t) or (new_assignee is not None
+                                         and new_assignee.id == current_user.id)
     new_due = None          # UTC datetime to store as a manual date
     if due_raw:
         parsed = _parse_due_date(due_raw, tz)
         if parsed is None:
             return jsonify(ok=False, error="Due date must be a date (YYYY-MM-DD)."), 400
         day, new_due = parsed
-        if day == old_due_day and not assigning:
+        if day == old_due_day and (not assigning or due_locked):
             new_due = None  # unchanged (even if already past): no-op
+        elif due_locked:
+            return _deny_due_change(t, f"pick {day.isoformat()}")
         elif day < datetime.now(tz).date():
             return jsonify(ok=False, error="Due date can't be in the past."), 400
+    if reset_due and due_locked:
+        return _deny_due_change(t, "reset to SLA")
 
     if new_status and new_status != t.status:
         t.status = new_status
@@ -455,6 +486,8 @@ def _ticket_update(ticket_id):
                             .astimezone(tz).strftime("%Y-%m-%d %H:%M")
                             if t.due_date_set_at else None),
         "risk_entry_id":   risk.id if risk else (t.risk_entry.id if t.risk_entry else None),
+        # The modal disables the due-date field when False (the assignee).
+        "can_edit_due":    can_edit_due(t),
         # Spec 05: the linked risk's accepted-until day while accepted_risk.
         "acceptance_expires": (expiry_day(t.risk_entry, tz)
                                if t.status == "accepted_risk" and t.risk_entry else None),
@@ -647,3 +680,93 @@ def sla_policy():
     # on the GET; the template shows its inline alert only without a flash).
     flash(f"SLA policy saved. {n} ticket due date{'s' if n != 1 else ''} recomputed.", "success")
     return redirect(url_for("vulns.sla_policy"))
+
+
+# ── Remediation metrics (spec 06) ───────────────────────────────────────────
+# Read-only views over app/vuln_metrics.py (all the maths lives there).
+
+def _metrics_args():
+    """(range_days, severity or None) from the query; anything invalid falls
+    back to the defaults (90 days, all severities)."""
+    from ..vuln_metrics import RANGES, DEFAULT_RANGE, SEVERITIES
+    raw = (request.args.get("range") or "").strip()
+    range_days = int(raw) if raw.isascii() and raw.isdigit() and int(raw) in RANGES \
+        else DEFAULT_RANGE
+    sev = (request.args.get("severity") or "").strip().lower()
+    return range_days, (sev if sev in SEVERITIES else None)
+
+
+@vulns_bp.route("/metrics")
+@login_required
+def metrics():
+    from ..sla import get_sla_policy
+    from ..vuln_metrics import (remediation_metrics, severity_rows, trend_series,
+                                snapshot_since, history_partial_before, window)
+    range_days, sev = _metrics_args()
+    now = datetime.now(timezone.utc)
+    (start, end), (p_start, p_end) = window(range_days, now)
+    m = remediation_metrics(start, end, sev, now=now)
+    prev = remediation_metrics(p_start, p_end, sev, now=now)
+    return render_template("vulns/metrics.html",
+                           range_days=range_days,
+                           severity_filter=sev,
+                           generated_at=now,
+                           metrics=m,
+                           prev_metrics=prev,
+                           by_severity=severity_rows(m, get_sla_policy(), sev),
+                           trend=trend_series(range_days, sev, now=now),
+                           partial_history=bool(m["backfilled"] or prev["backfilled"]),
+                           snapshot_since=snapshot_since(),
+                           # app-local date of the upgrade backfill (None without one)
+                           history_partial_before=history_partial_before())
+
+
+def _csv_cell(v):
+    """Spreadsheet-safe cell: neutralise formula injection (=, +, -, @, tab,
+    CR at the start of a text value, e.g. a scanner-supplied title)."""
+    if v is None:
+        return ""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
+@vulns_bp.route("/metrics.csv")
+@login_required
+def metrics_csv():
+    import csv
+    from io import StringIO
+    from flask import Response
+    from ..models import VulnRemediation
+    from ..vuln_metrics import remediation_query, window
+    range_days, sev = _metrics_args()
+    now = datetime.now(timezone.utc)
+    (start, end), _ = window(range_days, now)
+    tz = _app_tz()
+
+    def fmt(dt):
+        if dt is None:
+            return ""
+        return _utc(dt).astimezone(tz).strftime("%Y-%m-%d %H:%M")
+
+    rows = (remediation_query(start, end, sev)
+            .outerjoin(VulnTicket, VulnTicket.id == VulnRemediation.ticket_id)
+            .with_entities(VulnRemediation, VulnTicket.title, VulnTicket.vuln_name)
+            .order_by(VulnRemediation.resolved_at.desc(), VulnRemediation.id.desc()).all())
+    buf = StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Ticket ID", "Title", "Severity", "KEV", "Host", "Opened", "Resolved",
+                "Days to resolve", "Due", "Met SLA", "Resolved by", "Backfilled"])
+    for r, title, vuln_name in rows:
+        w.writerow([_csv_cell(x) for x in (
+            # ticket_id is NULL once the ticket (or its target) was deleted;
+            # the title snapshotted at close keeps the row readable.
+            r.ticket_id if r.ticket_id is not None else "",
+            r.title or title or vuln_name or r.cve_id or "", r.severity or "",
+            "yes" if r.is_kev else "no", r.host_ip or "", fmt(r.opened_at), fmt(r.resolved_at),
+            f"{r.days_to_resolve:.1f}", fmt(r.due_date),
+            "" if r.met_sla is None else ("yes" if r.met_sla else "no"),
+            r.resolved_by, "yes" if r.backfilled else "no")])
+    name = f"remediation-metrics-{range_days}d{'-' + sev if sev else ''}-{now.strftime('%Y%m%d')}.csv"
+    return Response(buf.getvalue().encode("utf-8-sig"), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})

@@ -331,7 +331,11 @@ def test_deleting_user_who_set_dates(app, admin_client, tk):
         cid = u2.id
     c = app.test_client()
     c.post("/login", data={"username": "carol", "password": PW})
-    assert _post(c, tk["id"], due_date=_day(12), assigned_to=str(cid)).get_json()["ok"]
+    # Carol sets the date, then the admin assigns her (no date field): since
+    # spec 06 QA an assignee (or self-assigner) can't change the due date.
+    assert _post(c, tk["id"], due_date=_day(12)).get_json()["ok"]
+    assert _post(admin_client, tk["id"], assigned_to=str(cid)).get_json()["ok"]
+    assert _ticket(app, tk["id"]).due_date_set_by == cid
     r = admin_client.post(f"/settings/users/{cid}/delete")
     assert r.status_code == 302
     with app.app_context():

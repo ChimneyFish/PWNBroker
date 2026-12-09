@@ -958,3 +958,15 @@ body {
 .verify-evidence-body > div { margin-bottom: 2px; }
 .verify-evidence pre { margin: 4px 0 0; max-height: 220px; overflow: auto; white-space: pre-wrap;
   word-break: break-all; font-size: 0.66rem; background: rgba(11,42,79,0.05); padding: 6px; border-radius: 4px; }
+
+/* Remediation metrics (vulns/metrics.html, spec 06) */
+.kpi-tile:hover { transform: none; }
+.kpi-tile .stat-value { font-size: 1.6rem; }
+.kpi-foot { margin-top: 10px; font-size: 0.72rem; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.kpi-delta { font-weight: 600; white-space: nowrap; }
+.kpi-count { font-size: 0.72rem; font-weight: 600; color: #5b7088; letter-spacing: 0; white-space: nowrap; }
+.kpi-sub { flex-basis: 100%; color: #64748b; font-size: 0.68rem; }
+.metrics-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  min-height: 200px; text-align: center; color: #5b7088; font-size: 0.85rem;
+  background: rgba(11,42,79,0.03); border-radius: 6px; padding: 16px; }
+.metrics-empty i { font-size: 1.6rem; color: #13798c; }

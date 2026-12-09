@@ -11,6 +11,8 @@
   const dueEl = $('edit-due'), resetBtn = $('edit-due-reset'), hintEl = $('edit-due-hint');
   const reqEl = $('edit-due-required'), errEl = $('edit-error'), saveBtn = $('edit-save');
   const shortSla = modalEl.dataset.slaStyle === 'short';
+  const lockedEl = $('edit-due-locked');
+  const selfId = modalEl.dataset.currentUserId || '';
   const acceptWrap = $('edit-accept-wrap'), acceptEl = $('edit-accept-expires'), acceptHint = $('edit-accept-hint');
 
   // Acceptance expiry limits (spec 05). today is the app-timezone day from the
@@ -60,8 +62,29 @@
   // Assigning to a (different) user makes the due date required for this save.
   function assigning() { return !!cur && assigneeEl.value !== '' && assigneeEl.value !== cur.assignee; }
 
+  // The ticket's assignee can't change its due date (server: 403). Locked when
+  // the server says so, when the current user is the assignee, or when they
+  // pick themselves in the assignee select.
+  function dueLocked() {
+    if (!cur) return false;
+    if (!cur.canEditDue) return true;
+    return selfId !== '' && assigneeEl.value === selfId;
+  }
+
+  function syncDueLock() {
+    const locked = dueLocked();
+    if (locked) {
+      // Back to the stored date; it is posted unchanged (a no-op server-side).
+      resetDue = false;
+      dueEl.value = cur.due;
+    }
+    dueEl.disabled = locked;
+    resetBtn.disabled = locked;
+    if (lockedEl) lockedEl.style.display = locked ? 'block' : 'none';
+  }
+
   function syncDueRequired() {
-    const req = assigning();
+    const req = assigning() && !dueLocked();
     dueEl.required = req;
     dueEl.classList.toggle('field-attention', req);
     reqEl.style.display = req ? '' : 'none';
@@ -72,7 +95,7 @@
     const sla = cur.slaDue && cur.slaReason ? `${cur.slaDue}, ${cur.slaReason}` : cur.slaDue;
     let hint;
     if (resetDue) hint = sla ? `Will reset to the SLA default (${sla}) on save.` : 'Will reset to the SLA default on save.';
-    else if (assigning()) hint = 'Pick the due date for this assignment' + (sla ? ` (SLA default: ${sla}).` : '.');
+    else if (assigning() && !dueLocked()) hint = 'Pick the due date for this assignment' + (sla ? ` (SLA default: ${sla}).` : '.');
     else if (cur.source === 'manual') hint = 'Set manually' + (sla ? ` (SLA default: ${sla}).` : '.');
     else hint = sla ? `SLA default: ${sla}` : 'No SLA default for this ticket.';
     hintEl.textContent = hint;
@@ -88,6 +111,10 @@
       slaDays: d.slaDays || '', slaReason: d.slaReason || '', fixed: d.dueFixed === '1',
       acceptExpires: d.acceptExpires || '',
     };
+    // '1'/'0' from the server; '' means "not sent", so apply the rule here.
+    cur.canEditDue = d.canEditDue === '1' ? true
+      : d.canEditDue === '0' ? false
+      : !(selfId !== '' && cur.assignee === selfId);
     resetDue = false;
     statusEl.value = cur.status;
     assigneeEl.value = cur.assignee;
@@ -96,6 +123,7 @@
     if (acceptEl) acceptEl.value = cur.acceptExpires;
     clearError();
     toggleJustification();
+    syncDueLock();
     syncDueRequired();
     renderDueHint();
     modal.show();
@@ -107,9 +135,10 @@
   });
   statusEl.addEventListener('change', toggleJustification);
   assigneeEl.addEventListener('change', () => {
+    syncDueLock();
     syncDueRequired();
     renderDueHint();
-    if (assigning()) {
+    if (assigning() && !dueLocked()) {
       // Prefilled with the current (or SLA) date, so accepting it is zero typing.
       if (!dueEl.value && cur.slaDue) dueEl.value = cur.slaDue;
       dueEl.focus();
@@ -118,6 +147,7 @@
   dueEl.addEventListener('input', () => { resetDue = false; clearError(); renderDueHint(); });
   if (acceptEl) acceptEl.addEventListener('input', clearError);
   resetBtn.addEventListener('click', () => {
+    if (dueLocked()) return;
     resetDue = true;
     dueEl.value = cur.slaDue;
     clearError();
@@ -130,11 +160,13 @@
     clearError();
     const status = statusEl.value;
     const notesVal = notesEl.value.trim();
+    const locked = dueLocked();
+    if (locked) { resetDue = false; dueEl.value = cur.due; }
     const due = dueEl.value;
-    const dueChanged = !resetDue && due !== cur.due;
+    const dueChanged = !locked && !resetDue && due !== cur.due;
     // A date picked at assignment is the assigner's choice: always send it so
     // it is recorded as manual, even when it equals the SLA prefill.
-    const sendDue = !resetDue && (dueChanged || assigning());
+    const sendDue = !locked && !resetDue && (dueChanged || assigning());
 
     if (status === 'accepted_risk' && !notesVal && cur.status !== 'accepted_risk') {
       showError('A justification is required to accept this risk.');
@@ -153,7 +185,7 @@
       else if (acceptVal > acceptMax) msg = `The acceptance expiry can be at most ${acceptMaxDays} days ahead (${acceptMax}).`;
       if (msg) { showError(msg); acceptEl.focus(); return; }
     }
-    if (assigning() && !due) {
+    if (!locked && assigning() && !due) {
       showError('Pick a due date for this assignment.');
       dueEl.focus();
       return;
@@ -174,14 +206,21 @@
     fd.append('assigned_to', assigneeEl.value);
     fd.append('notes', notesVal);
     if (accepting) fd.append('acceptance_expires', acceptVal);
-    if (resetDue) fd.append('reset_due_date', '1');
+    if (locked) { if (cur.due) fd.append('due_date', cur.due); }  // unchanged: a no-op
+    else if (resetDue) fd.append('reset_due_date', '1');
     else if (sendDue) fd.append('due_date', due);
 
     saveBtn.disabled = true;
     let res, data;
     try {
       res = await fetch(`/vulns/tickets/${encodeURIComponent(cur.id)}/update`, {method: 'POST', body: fd});
-      try { data = await res.json(); } catch (_) { data = {ok: false, error: `Save failed (HTTP ${res.status}).`}; }
+      try { data = await res.json(); } catch (_) {
+        data = {ok: false, error: res.status === 403
+          ? 'Only someone other than the assignee can change the due date. Nothing was saved.'
+          : `Save failed (HTTP ${res.status}).`};
+      }
+      // A 403 with a JSON body carries the server's reason in data.error.
+      if (!res.ok && data && data.ok === undefined) data.ok = false;
     } catch (_) {
       data = {ok: false, error: 'Network error, nothing was saved.'};
     } finally {
@@ -263,5 +302,7 @@
     d.dueSource = data.due_date_source || 'sla';
     if (data.sla_reason !== undefined) d.slaReason = data.sla_reason || '';
     d.slaDays = cur.slaDays;
+    // The assignee may have changed, and with it who can edit the due date.
+    d.canEditDue = data.can_edit_due === true ? '1' : data.can_edit_due === false ? '0' : '';
   }
 })();

@@ -122,6 +122,15 @@
 {% endif %}
 {%- endmacro %}
 
+{# Due-date permission: the ticket's assignee can't change its due date.
+   `can_edit_due(ticket)` is a Jinja global (app/__init__.py), so it works in
+   this context-free import. '' only if it is ever missing; ticket_edit.js then
+   applies the same rule (assignee == current user). The server enforces it
+   with a 403 either way. #}
+{% macro ticket_can_edit_due(t) -%}
+  {%- if can_edit_due is defined -%}{{ '1' if can_edit_due(t) else '0' }}{%- endif -%}
+{%- endmacro %}
+
 {# Edit button: all modal prefill values travel as escaped data-* attributes. #}
 {% macro edit_button(t, title='Edit ticket') -%}
 <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 ticket-edit-btn"
@@ -135,6 +144,7 @@
         data-sla-reason="{{ t.sla_reason if (t.sla_reason is defined and t.sla_reason) else '' }}"
         data-due-fixed="{{ '1' if (t.is_unproven or (t.status == 'patched' and t.patched_at)) else '' }}"
         data-accept-expires="{{ accepted_until_day(t) }}"
+        data-can-edit-due="{{ ticket_can_edit_due(t) }}"
         title="{{ title }}" aria-label="{{ title }} #{{ t.id }}">
   <i class="bi bi-pencil"></i>
 </button>

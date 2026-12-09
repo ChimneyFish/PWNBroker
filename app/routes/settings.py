@@ -180,8 +180,9 @@ def index():
             db.session.add(time_cfg)
             db.session.commit()
             # Daily jobs pinned to a local time follow the new timezone.
-            from ..scheduler.jobs import reschedule_grc_digest
+            from ..scheduler.jobs import reschedule_grc_digest, reschedule_vuln_metrics_snapshot
             reschedule_grc_digest(current_app._get_current_object())
+            reschedule_vuln_metrics_snapshot(current_app._get_current_object())
 
             if ntp_warn:
                 flash(f"Timezone saved. NTP server could not be applied: {ntp_warn}", "warning")

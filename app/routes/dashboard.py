@@ -31,6 +31,10 @@ def index():
         .all()
     )
 
+    # Spec 06: MTTR / SLA adherence card (last 90 days).
+    from ..vuln_metrics import dashboard_kpi
+    remediation_kpi = dashboard_kpi()
+
     return render_template(
         "dashboard/index.html",
         total_scans=total_scans,
@@ -39,4 +43,5 @@ def index():
         severity_map=severity_map,
         recent_scans=recent_scans,
         recent_vulns=recent_vulns,
+        remediation_kpi=remediation_kpi,
     )
