@@ -19,8 +19,8 @@ Deferred idea: cross-framework control mapping (L effort, needs licensed mapping
 ## Approved
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
-## In Dev
-- **#3+#4 Fixed/Resurfaced lifecycle + configurable KEV-aware SLA with asset criticality** (started 2026-12-08). Spec `specs/03-04-lifecycle-sla.md`, branch `feat/03-04-lifecycle-sla`. Includes U-1 (Rescan verified badge/filter). Linda: 3 QA rounds; false-close bugs BUG-1/4/5/6 fixed. Committed `f7bac98` on the branch (1357 tests pass). Awaiting the user's OK to merge. Open question: scope auto-close to the scanned target (overlapping private IPs across sites).
+## Done (2026-12-08, #3+#4)
+- **#3+#4 Fixed/Resurfaced lifecycle + configurable KEV-aware SLA with asset criticality** (started 2026-12-08). Spec `specs/03-04-lifecycle-sla.md`, branch `feat/03-04-lifecycle-sla`. Includes U-1 (Rescan verified badge/filter). Linda: 3 QA rounds; false-close bugs BUG-1/4/5/6 fixed. Committed `f7bac98` on the branch (1357 tests pass). Merged into main 2026-12-08 (1357 tests pass). Open question: scope auto-close to the scanned target (overlapping private IPs across sites).
 
 ## Done (2026-12-08)
 - **#2 Control due dates and GRC review cadence**: Linda PASS (2 QA rounds). Merged into main with A1.
