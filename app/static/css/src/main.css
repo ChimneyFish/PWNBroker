@@ -601,6 +601,12 @@ body {
   border-color: #ef7318 !important;
   box-shadow: 0 0 0 3px rgba(239,115,24,0.18) !important;
 }
+/* Server-side validation error on a field (e.g. /vulns/sla-policy). */
+.form-control.is-invalid, .form-select.is-invalid {
+  border-color: #c62828 !important;
+  box-shadow: 0 0 0 3px rgba(198,40,40,0.15) !important;
+}
+.invalid-feedback { display: block; font-size: 0.72rem; font-weight: 600; color: #c62828; margin-top: 0.25rem; }
 .form-label { font-size: 0.78rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.07em; }
 
 /* ── Buttons ─────────────────────────────────────────────────────────────── */

@@ -357,18 +357,27 @@ def enrich_all_cves(app=None):
         # can add a CVE to the catalog at any time and it's one cheap request.
         kev_index = get_kev_index()
         kev_now   = datetime.now(timezone.utc)
-        for cve_id in all_cves:
+        newly_listed = []
+        # An empty index means the catalog couldn't be read (no cache yet,
+        # download or parse failed) — the real catalog is never empty. Don't
+        # take that as "every CVE left the KEV list".
+        for cve_id in (all_cves if kev_index else []):
             e = CVEEnrichment.query.filter_by(cve_id=cve_id).first()
             if not e:
                 e = CVEEnrichment(cve_id=cve_id)
                 db.session.add(e)
             kev = kev_index.get(cve_id.upper())
+            if kev and not e.kev_listed:
+                newly_listed.append(cve_id)
             e.kev_listed     = bool(kev)
             e.kev_date_added = kev["date_added"] if kev else None
             e.kev_due_date   = kev["due_date"] if kev else None
             e.kev_ransomware = kev["ransomware"] if kev else False
             e.kev_fetched_at = kev_now
         db.session.commit()
+        if newly_listed:
+            from ..sla import on_kev_newly_listed
+            on_kev_newly_listed(newly_listed)   # never raises
 
         # Only re-fetch EPSS/NVD/ATT&CK for stale entries
         stale = []
@@ -455,6 +464,7 @@ def enrich_scan_cves(cve_ids: list[str], app=None):
         now = datetime.now(timezone.utc)
         kev_index = get_kev_index()
         epss_data = fetch_epss(unique_ids)
+        newly_listed = []
 
         for cve_id in unique_ids:
             e = CVEEnrichment.query.filter_by(cve_id=cve_id).first()
@@ -463,11 +473,14 @@ def enrich_scan_cves(cve_ids: list[str], app=None):
                 db.session.add(e)
 
             kev = kev_index.get(cve_id.upper())
-            e.kev_listed     = bool(kev)
-            e.kev_date_added = kev["date_added"] if kev else e.kev_date_added
-            e.kev_due_date   = kev["due_date"] if kev else e.kev_due_date
-            e.kev_ransomware = kev["ransomware"] if kev else e.kev_ransomware
-            e.kev_fetched_at = now
+            if kev_index:   # empty = catalog unreadable: keep what we knew
+                if kev and not e.kev_listed:
+                    newly_listed.append(cve_id)
+                e.kev_listed     = bool(kev)
+                e.kev_date_added = kev["date_added"] if kev else e.kev_date_added
+                e.kev_due_date   = kev["due_date"] if kev else e.kev_due_date
+                e.kev_ransomware = kev["ransomware"] if kev else e.kev_ransomware
+                e.kev_fetched_at = now
 
             if cve_id in epss_data:
                 e.epss_score      = epss_data[cve_id]["score"]
@@ -475,6 +488,12 @@ def enrich_scan_cves(cve_ids: list[str], app=None):
                 e.epss_fetched_at = now
 
         db.session.commit()
+        if newly_listed:
+            # Tickets already open for these CVEs (e.g. on other hosts) get
+            # the tighter KEV deadline; this scan's new tickets get it when
+            # the post-scan sync creates them.
+            from ..sla import on_kev_newly_listed
+            on_kev_newly_listed(newly_listed)   # never raises
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

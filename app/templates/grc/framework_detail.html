@@ -373,7 +373,8 @@ async function assessControl(ctrlId) {
   const cell = document.getElementById(`assessed-at-${ctrlId}`);
   if (cell) {
     const now = new Date().toISOString().slice(0,10);
-    cell.innerHTML = `${now}<div style="font-size:0.65rem">{{ current_user.username }}</div>`;
+    // Username as a JSON string literal + escHtml: never raw inside JS source.
+    cell.innerHTML = `${escHtml(now)}<div style="font-size:0.65rem">${escHtml({{ current_user.username | tojson }})}</div>`;
   }
 }
 

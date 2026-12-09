@@ -91,7 +91,8 @@ def test_static_js_escapes_and_guards():
     assert "innerHTML" in js
     # every server/DOM value interpolated into innerHTML goes through escHtml
     for val in ("data.due_date", "data.days_overdue", "modalEl.dataset.currentUser", "cur.slaDays",
-                "data.due_date_set_at", "data.due_date_set_by || 'unknown'"):
+                "data.due_date_set_at", "data.due_date_set_by || 'unknown'",
+                "reason"):   # sla_reason (spec 03+04)
         assert f"escHtml({val})" in js
     assert "errEl.textContent = msg" in js
     assert "fd.append('reset_due_date', '1')" in js and "fd.append('due_date', due)" in js

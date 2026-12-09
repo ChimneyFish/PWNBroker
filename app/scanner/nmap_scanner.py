@@ -76,10 +76,12 @@ def _parse_hosts(nm) -> Tuple[List[Dict], Dict]:
     return port_results, host_metadata
 
 
-def run_port_scan(host: str, port_range: str = "1-1024") -> Tuple[List[Dict], Dict]:
+def run_port_scan(host: str, port_range: str = "1-1024", scripts: bool = True) -> Tuple[List[Dict], Dict]:
     """
     Full port + service + OS scan for a single host.
     For CIDR ranges, uses a faster mode (skips OS detection and NSE scripts).
+    scripts=False ("cve" scan type): service/version detection only — no NSE
+    scripts and no OS detection, on any host.
     Returns (port_results, host_metadata).
     """
     # A NULL port_range (legacy rows) is passed through as before: python-nmap
@@ -120,7 +122,7 @@ def run_port_scan(host: str, port_range: str = "1-1024") -> Tuple[List[Dict], Di
             use_pn = False
     pn_flag = "-Pn " if use_pn else ""
 
-    if is_subnet:
+    if is_subnet or not scripts:
         args = f"-sV {pn_flag}--open -T4"
     else:
         # vulns.showall makes vuln scripts also print NOT VULNERABLE verdicts,

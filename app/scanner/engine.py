@@ -92,8 +92,9 @@ def _parse_nse_vuln_scripts(scripts: dict, host: str, port, protocol: str) -> li
 _MAX_CONCURRENT_SCANS = 4
 _scan_slots = threading.Semaphore(_MAX_CONCURRENT_SCANS)
 # How long a finished scan waits for a ticket sync already in progress before
-# queueing its own instead. Long on purpose: a quick scan's auto-close
-# (routes/assets._launch_scan) must run after this scan's tickets exist.
+# queueing its own instead. Long on purpose: the post-scan close step
+# (vuln_lifecycle.close_resolved_after_scan) should run after this scan's
+# tickets exist.
 _POST_SCAN_SYNC_WAIT = 600
 
 
@@ -175,6 +176,10 @@ def _append_port_results(results, scan_id, ports, do_cve=False):
     for p in ports:
         if "error" in p:
             continue
+        # The product string the lookup gets. Only nmap's own product counts
+        # as identified: the service-name fallback ("http") isn't a product.
+        lookup_product = p.get("product", p.get("service", ""))
+        identified = bool(p.get("product")) and p.get("product") != "unknown"
         results.append(ScanResult(
             scan_id=scan_id,
             result_type="port",
@@ -187,7 +192,9 @@ def _append_port_results(results, scan_id, ports, do_cve=False):
             description=f"Service: {p.get('service','unknown')} {p.get('product','')} {p.get('version','')}".strip(),
             cpe=p.get("cpe", ""),
             raw_data=str(p),
+            cve_lookup=False,   # set below once the lookup says it judged
         ))
+        port_row = results[-1]
 
         # NSE vuln-category scripts actively probed this port and reported a
         # verdict. VULNERABLE is live proof; LIKELY VULNERABLE is a heuristic
@@ -224,10 +231,17 @@ def _append_port_results(results, scan_id, ports, do_cve=False):
 
         if do_cve:
             cves = lookup_cves_for_service(
-                p.get("product", p.get("service", "")),
+                lookup_product,
                 p.get("version", ""),
                 cpe=p.get("cpe", ""),
             )
+            # Judged = a real version match ran for this port's service
+            # (CveLookupResult.judged). A plain list (older stubs) counts only
+            # with an identified product and a banner version.
+            judged = getattr(cves, "judged", None)
+            if judged is None:
+                judged = bool((p.get("version") or "").strip())
+            port_row.cve_lookup = bool(identified and judged)
             for cve in cves:
                 # A CPE/keyword-correlated CVE match: NVD says this
                 # product+version *can* be vulnerable, not that this host is
@@ -305,6 +319,10 @@ def run_scan(scan_id: int, app=None):
             scan.started_at = datetime.now(timezone.utc)
             db.session.commit()
 
+            # Count CVE lookup failures during this scan (mirror error, NVD
+            # unreachable): a scan whose lookups failed must not close tickets.
+            from .cve_lookup import begin_health, end_health
+            cve_health = begin_health()
             try:
                 results = []
                 host = scan.target.host
@@ -471,6 +489,18 @@ def run_scan(scan_id: int, app=None):
                             raw_data=r.get("raw_data"),
                         ))
 
+                # ── CVE lookup only: service/version detection + CVE match ────────
+                # No NSE scripts, no OS/EOL/web checks. Its findings are port
+                # findings like a full scan's version matches (a later full scan
+                # can close them), but a "cve" scan never closes tickets itself
+                # (see app/vuln_lifecycle.py).
+                if scan_type == "cve":
+                    from .nmap_scanner import run_port_scan
+                    ports, host_meta = run_port_scan(host, scan.port_range, scripts=False)
+                    _append_port_results(results, scan_id, ports, do_cve=True)
+                    if host_meta:
+                        _enrich_assets(scan.target_id, host_meta)
+
                 # ── Port scan (single host or CIDR subnet) ────────────────────────
                 if scan_type in ("full", "port"):
                     from .nmap_scanner import run_port_scan
@@ -630,6 +660,14 @@ def run_scan(scan_id: int, app=None):
                 except Exception as e:
                     current_app.logger.warning("Exploit verification failed: %s", e)
 
+                end_health()
+                if scan_type in ("full", "cve"):
+                    scan.cve_lookup_ok = cve_health["failures"] == 0
+                    if not scan.cve_lookup_ok:
+                        current_app.logger.warning(
+                            "Scan %s: %d CVE lookup failure(s) (%s); it won't close "
+                            "version-matched tickets", scan_id, cve_health["failures"],
+                            "; ".join(cve_health["reasons"]))
                 db.session.bulk_save_objects(results)
                 scan.status = "done"
                 # Commit before enrichment: enrich_scan_cves writes through its
@@ -662,20 +700,29 @@ def run_scan(scan_id: int, app=None):
                     description=str(e),
                 ))
 
+            end_health()
             scan.completed_at = datetime.now(timezone.utc)
             db.session.commit()
         finally:
             _scan_slots.release()
 
         # Turn this scan's findings into VulnTickets now, so scheduled jobs
-        # (correlation, auto-assess, reports) and the quick-scan auto-close in
-        # routes/assets._launch_scan (which runs after this returns) see them.
-        # Runs after the scan is committed as done and after CVE enrichment;
-        # a sync failure is logged and never marks the scan failed.
+        # (correlation, auto-assess, reports) and the lifecycle step below
+        # see them. Runs after the scan is committed as done and after CVE
+        # enrichment; a sync failure is logged and never marks the scan failed.
+        done = scan.status == "done"
         try:
-            if scan.status == "done":
+            if done:
                 from ..vuln_sync import sync_tickets
                 sync_tickets(f"scan:{scan_id}", wait=_POST_SCAN_SYNC_WAIT)
         except Exception as e:
             db.session.rollback()
             _app.logger.error("Ticket sync after scan %s failed: %s", scan_id, e)
+
+        # Spec 03 A1: close the tickets this scan proves fixed (full scans
+        # only; see app/vuln_lifecycle.py for the coverage rules). Once per
+        # scan, here only, under ticket_write_lock; idempotent; logs and
+        # swallows its own errors.
+        if done:
+            from ..vuln_lifecycle import close_resolved_after_scan
+            close_resolved_after_scan(scan_id, _app)

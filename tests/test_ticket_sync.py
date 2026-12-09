@@ -277,11 +277,12 @@ def test_failed_scan_does_not_sync(app):
 
 def test_quick_scan_syncs_before_auto_close_and_keeps_round1_rules(app):
     """A quick full scan: the new finding becomes a ticket (sync runs inside
-    run_scan, before _auto_close_resolved_vulns), an open ticket it no longer
-    sees is patched, and an in_progress one only gets a note."""
+    run_scan, before the close step — since spec 03 the engine's
+    vuln_lifecycle hook, once per scan), an open ticket it no longer sees is
+    patched, and an in_progress one only gets a note."""
     from app.models import VulnTicket
     from app.routes import assets
-    from app import vuln_sync
+    from app import vuln_sync, vuln_lifecycle
     with app.app_context():
         t = _target()
         old = _scan(t, started_at=_utcnow() - timedelta(days=2))
@@ -303,7 +304,7 @@ def test_quick_scan_syncs_before_auto_close_and_keeps_round1_rules(app):
     fake_cve = {"cve_id": "CVE-NEW", "description": "d", "cvss_score": 9.8,
                 "severity": "critical", "cpe": "", "match_confidence": "cpe"}
     order = []
-    real_sync, real_close = vuln_sync.sync_tickets, assets._auto_close_resolved_vulns
+    real_sync, real_close = vuln_sync.sync_tickets, vuln_lifecycle.close_resolved_for_scan
 
     def spy_sync(*a, **kw):
         order.append("sync")
@@ -321,7 +322,7 @@ def test_quick_scan_syncs_before_auto_close_and_keeps_round1_rules(app):
          patch("app.scanner.verify.verify_results", return_value={}), \
          patch("app.grc.enrichment.enrich_scan_cves", return_value=None), \
          patch.object(vuln_sync, "sync_tickets", side_effect=spy_sync), \
-         patch.object(assets, "_auto_close_resolved_vulns", side_effect=spy_close):
+         patch.object(vuln_lifecycle, "close_resolved_for_scan", side_effect=spy_close):
         assets._launch_scan(qid, HOST, app)
 
     assert order == ["sync", "close"]

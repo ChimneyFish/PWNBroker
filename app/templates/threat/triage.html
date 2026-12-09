@@ -128,11 +128,14 @@
           <i class="bi bi-exclamation-triangle me-1"></i>Raise Alert
         </button>
       </form>
-      <a href="{{ url_for('threat.lookup') }}"
-         onclick="event.preventDefault();(function(){var f=document.createElement('form');f.method='POST';f.action='{{ url_for('threat.lookup') }}';var i=document.createElement('input');i.name='indicator';i.value='{{ case.ioc }}';f.appendChild(i);var c=document.createElement('input');c.name='csrf_token';c.value=document.querySelector('meta[name=\'csrf-token\']').content;f.appendChild(c);document.body.appendChild(f);f.submit();}())"
-         class="btn btn-outline-secondary btn-sm w-full">
-        <i class="bi bi-search me-1"></i>Full IOC Lookup
-      </a>
+      {#- A real form: the IOC is attacker-influenced and must never be pasted into JS source. -#}
+      <form method="POST" action="{{ url_for('threat.lookup') }}" class="w-full" id="ioc-lookup-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="indicator" value="{{ case.ioc }}">
+        <button type="submit" class="btn btn-outline-secondary btn-sm w-full">
+          <i class="bi bi-search me-1"></i>Full IOC Lookup
+        </button>
+      </form>
       <button class="btn btn-outline-secondary btn-sm w-full" type="button"
               data-toggle="collapse" data-target="#dismiss-{{ case.id }}">
         <i class="bi bi-x-circle me-1"></i>Dismiss

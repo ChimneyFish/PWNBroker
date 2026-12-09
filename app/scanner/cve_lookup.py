@@ -23,6 +23,38 @@ log = logging.getLogger(__name__)
 _NVD_CALL_LOCK = threading.Lock()
 
 
+# ── lookup health (spec 03 follow-up) ───────────────────────────────────────
+# A scan may only treat "CVE not found" as "CVE gone" if its lookups actually
+# ran. The engine brackets a scan's lookups with begin_health()/end_health();
+# every NVD failure (no URL, unusable response, retries exhausted) and every
+# mirror error in between is counted here, per thread (each scan runs on its
+# own thread).
+_health = threading.local()
+
+
+def begin_health():
+    """Start counting lookup failures on this thread. Returns the state dict
+    {"failures": int, "reasons": [str]} (filled in as lookups run)."""
+    state = {"failures": 0, "reasons": []}
+    _health.state = state
+    return state
+
+
+def end_health():
+    _health.state = None
+
+
+def _lookup_failed(reason):
+    # Per-thread running total, so a single lookup can tell whether anything
+    # failed while it ran (lookup_cves_for_service's "judged" flag).
+    _health.total = getattr(_health, "total", 0) + 1
+    state = getattr(_health, "state", None)
+    if state is not None:
+        state["failures"] += 1
+        if len(state["reasons"]) < 5:
+            state["reasons"].append(reason)
+
+
 def _get_nvd_api_key() -> str:
     """Return NVD API key: env var first, DB ThreatConfig as fallback."""
     key = current_app.config.get("NVD_API_KEY", "")
@@ -42,6 +74,7 @@ def _nvd_get(url: str, params: dict, api_key: str, max_retries: int = 5) -> Opti
     (5 req/30s unauthenticated, 50 req/30s with a key) with exponential
     backoff on 403/429. Returns the parsed JSON body, or None on failure."""
     if not url:
+        _lookup_failed("no NVD API URL configured")
         return None
     headers = {"apiKey": api_key} if api_key else {}
     delay = 0.7 if api_key else 6.5
@@ -69,12 +102,14 @@ def _nvd_get(url: str, params: dict, api_key: str, max_retries: int = 5) -> Opti
             except Exception as e:
                 log.warning("NVD returned an unusable response for %s %r: HTTP %d: %s",
                             url, params, resp.status_code, e)
+                _lookup_failed(f"NVD HTTP {resp.status_code}")
                 return None
 
             time.sleep(delay)
             return data
 
     log.warning("NVD request exhausted all %d retries for %s %r — giving up", max_retries, url, params)
+    _lookup_failed("NVD unreachable (retries exhausted)")
     return None
 
 
@@ -230,6 +265,11 @@ def resolve_cpe(product: str, version: str = "") -> Optional[str]:
     keyword = f"{product} {version}".strip()
     data = _nvd_get(url, {"keywordSearch": keyword, "resultsPerPage": 30}, api_key)
 
+    if data is None:
+        # NVD failed: don't cache "no CPE" for 30 days (that would make later
+        # scans look up nothing, silently). The failure was recorded above.
+        return cached.resolved_cpe if cached else None
+
     resolved = None
     if data:
         best_score = 1  # require at least some product/vendor token overlap
@@ -342,6 +382,14 @@ def lookup_cves_by_keyword(product: str, version: str = "", max_results: int = 5
     api_key = _get_nvd_api_key()
     url = current_app.config.get("NVD_API_URL")
     data = _nvd_get(url, {"keywordSearch": keyword, "resultsPerPage": max_results}, api_key)
+    if data is None:
+        # NVD failed: don't cache an empty result as if nothing matched.
+        if cached:
+            try:
+                return json.loads(cached.cve_data)
+            except Exception:
+                pass
+        return []
 
     cves = []
     if data:
@@ -367,14 +415,57 @@ def lookup_cves_by_keyword(product: str, version: str = "", max_results: int = 5
     return cves
 
 
+class CveLookupResult(list):
+    """lookup_cves_for_service's result: the CVE dicts (a plain list for every
+    existing caller) plus `judged` — True only if a real version match ran
+    (a resolved application CPE/product AND a concrete version, without
+    errors), so "no CVEs" means "none for this version". False for no
+    product, no version, an unresolvable product, the keyword-only fallback,
+    or any lookup error: then an empty result proves nothing (spec 03
+    BUG-5)."""
+
+    def __init__(self, items=(), judged=False):
+        super().__init__(items)
+        self.judged = judged
+
+
+def _cpe23_app_version(cpe23):
+    """(part, version) of a CPE 2.3 string, or (None, None)."""
+    if not cpe23 or not cpe23.startswith("cpe:2.3:"):
+        return None, None
+    f = cpe23.split(":")
+    if len(f) < 6:
+        return None, None
+    return f[2], f[5]
+
+
+_PRECISE_VERSION = re.compile(r"^\d+(?:\.\d+){2,}|^\d+(?:\.\d+)*[a-z]+\d*", re.I)
+
+
+def _version_is_precise(v) -> bool:
+    """A banner version that pins one release: three or more numeric parts
+    ("2.4.49", "8.0.33") or a release suffix ("8.2p1", "1.1.1k"). A truncated
+    one ("2.4", e.g. Apache ServerTokens Minor) doesn't: CVEs listed for exact
+    releases like 2.4.49 would silently not match it, so an absent CVE proves
+    nothing. Two-part versions are treated as truncated even for products
+    whose releases really are two-part (e.g. Exim 4.94): those tickets then
+    stay open for a person to close, which errs on the safe side."""
+    return bool(v) and bool(_PRECISE_VERSION.match(str(v).strip()))
+
+
 def lookup_cves_for_service(product: str, version: str = "", max_results: int = 5, cpe: str = "") -> List[Dict]:
     """Look up CVEs for a discovered service. Prefers exact CPE matching
     (using nmap's own `cpe`, or resolving one via the NVD CPE dictionary) and
     only falls back to free-text keyword search when no CPE can be resolved
     at all — a wrong CPE guess would silently produce wrong CVEs, so
-    `resolve_cpe` returns None rather than guess in that case."""
+    `resolve_cpe` returns None rather than guess in that case.
+
+    Returns a CveLookupResult (a list) whose .judged says whether a real
+    version match ran — see CveLookupResult."""
     if not product or product in ("unknown", ""):
-        return []
+        return CveLookupResult()
+    fails_before = getattr(_health, "total", 0)
+    version = (version or "").strip()
 
     # Local NVD + CVE.org mirror (app/cve_mirror) is the CVE source once its
     # first full sync has completed; the live NVD API below is only the
@@ -385,10 +476,17 @@ def lookup_cves_for_service(product: str, version: str = "", max_results: int = 
             results, used_cpe = mirror.lookup_service(product, version, _cpe22_to_23(cpe) if cpe else "")
             for r in results:
                 r["cpe"] = used_cpe
-            return results
+            # lookup_service returns ([], "") when it had no application
+            # target or no version: nothing was matched. A truncated banner
+            # version ("2.4") isn't a real version match either.
+            eff_ver = version or (_cpe23_app_version(used_cpe)[1] if used_cpe else "")
+            return CveLookupResult(results, judged=bool(used_cpe) and _version_is_precise(eff_ver))
     except Exception as e:
         log.warning("CVE mirror lookup failed for %s %s, falling back to the NVD API: %s",
                     product, version, e)
+        # A broken mirror makes this scan's lookups untrustworthy even if the
+        # NVD fallback below answers.
+        _lookup_failed(f"CVE mirror error: {e.__class__.__name__}")
 
     # nmap reports its own `cpe` field in CPE 2.2 URI-binding format
     # ("cpe:/a:vendor:product:version"), but NVD's `cpeName` query parameter
@@ -408,9 +506,18 @@ def lookup_cves_for_service(product: str, version: str = "", max_results: int = 
         results = lookup_cves_by_cpe(resolved_cpe)
         for r in results:
             r["cpe"] = resolved_cpe
-        return results
+        part, cpe_ver = _cpe23_app_version(resolved_cpe)
+        concrete = cpe_ver not in (None, "", "*", "-")
+        if resolved_cpe is not nmap_cpe_23:
+            # A dictionary-resolved CPE only counts if it names the banner
+            # version (with no version it is some other release's CPE).
+            concrete = concrete and bool(version) and cpe_ver.lower() == version.lower()
+        judged = (part == "a" and concrete and _version_is_precise(cpe_ver)
+                  and getattr(_health, "total", 0) == fails_before)
+        return CveLookupResult(results, judged=judged)
 
+    # Free-text keyword search: relevance only, never a version match.
     results = lookup_cves_by_keyword(product, version, max_results)
     for r in results:
         r["cpe"] = ""
-    return results
+    return CveLookupResult(results, judged=False)

@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from app import _migrate_dedupe_assets, _migrate_indexes
+from app import _migrate_columns, _migrate_dedupe_assets, _migrate_indexes
 
 _LEGACY_ASSETS_TABLE = """
 CREATE TABLE assets (
@@ -41,6 +41,11 @@ def _recreate_assets_without_constraint(db):
     db.session.execute(text("DROP TABLE assets"))
     db.session.execute(text(_LEGACY_ASSETS_TABLE))
     db.session.commit()
+    # Boot order (create_app): _migrate_columns adds newer Asset columns
+    # (e.g. criticality, spec 04) before _migrate_dedupe_assets runs or
+    # anything queries Asset through the ORM.
+    from flask import current_app
+    _migrate_columns(current_app)
 
 
 class TestMigrateDedupeAssets:
