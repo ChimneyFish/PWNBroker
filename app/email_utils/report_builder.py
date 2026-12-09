@@ -740,6 +740,130 @@ tbody tr:hover{{background:#f0f9ff}}
 
 # ── Technical Overview PDF ────────────────────────────────────────────────────
 
+# ── Remediation metrics helpers (spec 06) ────────────────────────────────────
+# The numbers come from app/vuln_metrics.py (the same functions as the
+# /vulns/metrics page); these only lay them out.
+
+def _days_label(n):
+    return "—" if n is None else f"{n} day{'' if n == 1 else 's'}"
+
+
+def sla_window_labels(policy=None):
+    """{severity: "N days"} from the current SLA policy (spec 04)."""
+    from ..sla import get_sla_policy
+    policy = policy or get_sla_policy()
+    return {sev: _days_label(getattr(policy, f"days_{sev}", None)) for sev in SEV_ORDER}
+
+
+def _fmt_days(v):
+    return "—" if v is None else f"{v:.1f} d"
+
+
+def _fmt_pct(v):
+    return "—" if v is None else f"{v:.1f}%"
+
+
+def _with_n(text, n):
+    """A figure with its sample size ("4.0 d (n=3)"); "—" when n = 0."""
+    return f"{text} (n={n})" if n else "—"
+
+
+def remediation_severity_rows(metrics, policy=None):
+    """Header + one row per severity: Severity | Closed | MTTR | Median |
+    Adherence | Policy SLA (plain strings). Every figure carries its n
+    (adherence: closures that had a due date); "—" when n = 0."""
+    from ..sla import get_sla_policy
+    from ..vuln_metrics import severity_rows
+    policy = policy or get_sla_policy()
+    rows = [["Severity", "Closed", "MTTR", "Median", "Adherence", "Policy SLA"]]
+    for r in severity_rows(metrics, policy):
+        n = r["n"]
+        adh_n = metrics["by_severity"][r["severity"]]["adherence_n"]
+        rows.append([r["severity"], str(n),
+                     _with_n(_fmt_days(r["mttr"]), n),
+                     _with_n(_fmt_days(r["median"]), n),
+                     _with_n(_fmt_pct(r["adherence"]), adh_n),
+                     _days_label(r["sla_days"])])
+    return rows
+
+
+def _remediation_severity_table(metrics, policy=None):
+    rows = remediation_severity_rows(metrics, policy)
+    data = [rows[0]] + [[_sev_para(r[0])] + r[1:] for r in rows[1:]]
+    t = Table(data, colWidths=[1.1*inch, 0.8*inch, 1.0*inch, 1.0*inch, 1.1*inch, 1.1*inch])
+    t.setStyle(_std_table_style())
+    return t
+
+
+def _metrics_90d(now):
+    """(current 90 days, previous 90 days) remediation_metrics."""
+    from ..vuln_metrics import remediation_metrics, window
+    (start, end), (p_start, p_end) = window(90, now)
+    return (remediation_metrics(start, end, now=now),
+            remediation_metrics(p_start, p_end, now=now, include_current=False))
+
+
+def _delta_label(cur, prev, unit):
+    """Short change vs the previous 90 days ("-10.4 d vs prior"); kept
+    short so it fits one line of a tile."""
+    if cur is None or prev is None:
+        return "no prior data"
+    d = cur - prev
+    if abs(d) < 0.05:
+        return "same as prior"
+    if isinstance(cur, int) and isinstance(prev, int):
+        return f"{d:+d}{unit} vs prior"     # a count: "+1", not "+1.0"
+    return f"{d:+.1f}{unit} vs prior"
+
+
+def _backlog_trend_flowables(S, now, min_days=7):
+    """An open-backlog line chart over the last 90 days of snapshots when
+    there are at least min_days of them, else one line saying when the
+    trend begins."""
+    from ..vuln_metrics import trend_series, snapshot_since
+    tr = trend_series(90, now=now)
+    labels = tr["labels"]
+    if len(labels) < min_days:
+        since = snapshot_since()
+        when = since.isoformat() if since else "the first daily snapshot after this upgrade"
+        return [Paragraph(f"Backlog trend: history is recorded daily from the upgrade on; "
+                          f"the trend begins on {h(when)} and is charted once 7 days exist.",
+                          S["small"])]
+    from reportlab.graphics.shapes import Drawing, String, Line
+    from reportlab.graphics.charts.linecharts import HorizontalLineChart
+    total = [sum(tr["open_by_sev"][s][i] for s in SEV_ORDER) for i in range(len(labels))]
+    overdue = tr["overdue"]
+    d = Drawing(6.5 * inch, 2.4 * inch)
+    lc = HorizontalLineChart()
+    lc.x, lc.y = 40, 40
+    lc.width, lc.height = 6.5 * inch - 60, 2.4 * inch - 70
+    lc.data = [tuple(total), tuple(overdue)]
+    step = max(1, len(labels) // 8)
+    lc.categoryAxis.categoryNames = [lab[5:] if i % step == 0 else ""
+                                     for i, lab in enumerate(labels)]
+    lc.categoryAxis.labels.fontName = "Helvetica"
+    lc.categoryAxis.labels.fontSize = 6
+    lc.categoryAxis.labels.angle = 30
+    lc.categoryAxis.labels.boxAnchor = "ne"
+    lc.valueAxis.valueMin = 0
+    top = max(total + overdue)
+    lc.valueAxis.valueMax = max(4, int(top * 1.15) + 1)
+    lc.valueAxis.labels.fontName = "Helvetica"
+    lc.valueAxis.labels.fontSize = 7
+    lc.lines[0].strokeColor = BRAND
+    lc.lines[0].strokeWidth = 1.5
+    lc.lines[1].strokeColor = SEV_COLOR["critical"]
+    lc.lines[1].strokeWidth = 1.5
+    d.add(lc)
+    y = 2.4 * inch - 14
+    for i, (label, col) in enumerate((("Open (all severities)", BRAND),
+                                      ("Overdue", SEV_COLOR["critical"]))):
+        x = 40 + i * 140
+        d.add(Line(x, y + 3, x + 14, y + 3, strokeColor=col, strokeWidth=2))
+        d.add(String(x + 18, y, label, fontName="Helvetica", fontSize=7, fillColor=SLATE))
+    return [Paragraph("Open backlog, last 90 days", S["h3"]), d]
+
+
 def build_tech_overview_pdf() -> bytes:
     from ..models import Scan, ScanResult, VulnTicket, Asset
 
@@ -804,6 +928,12 @@ def build_tech_overview_pdf() -> bytes:
     asset_count   = Asset.query.count()
     scanned_count = Scan.query.filter_by(status="done").count()
 
+    from ..sla import get_sla_policy
+    policy = get_sla_policy()
+    # SLA windows from the current policy (spec 04), not the pre-#4 fixed map.
+    sla_map = sla_window_labels(policy)
+    rem_metrics, _ = _metrics_90d(datetime.now(timezone.utc))
+
     # ── Cover ─────────────────────────────────────────────────────────────────
     _cover_page(story, S,
                 "Technical Vulnerability\nManagement Overview",
@@ -849,7 +979,8 @@ def build_tech_overview_pdf() -> bytes:
         f"PwnBroker has completed <b>{scanned_count}</b> scans across "
         f"<b>{asset_count}</b> inventoried assets with <b>{total_vulns}</b> total findings."
         f"{_verify_sentence(all_results)} "
-        "Critical and High findings require remediation within 1 and 7 days respectively.",
+        f"Under the current SLA policy, Critical and High findings require remediation "
+        f"within {sla_map['critical']} and {sla_map['high']} respectively.",
         S["body"]))
     story.append(Spacer(1, 16))
 
@@ -857,8 +988,6 @@ def build_tech_overview_pdf() -> bytes:
     story.append(_anchor("sec_sev"))
     story.append(Paragraph("2. Severity Distribution", S["h2"]))
     story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=6))
-    sla_map = {"critical": "1 day", "high": "7 days", "medium": "30 days",
-               "low": "90 days", "info": "180 days"}
     sev_rows = [["Severity", "Count", "% of Total", "SLA Window"]]
     for sev in SEV_ORDER:
         cnt = sev_counts[sev]
@@ -959,6 +1088,14 @@ def build_tech_overview_pdf() -> bytes:
         story.append(stt)
     else:
         story.append(Paragraph("No vulnerability tickets created yet.", S["body"]))
+    story.append(Spacer(1, 10))
+    story.append(Paragraph("Remediation by severity (last 90 days)", S["h3"]))
+    story.append(Paragraph(
+        "Tickets patched in the last 90 days: mean (MTTR) and median days from opened to "
+        "patched, and the share closed by their due date. Policy SLA is the current policy.",
+        S["small"]))
+    story.append(Spacer(1, 4))
+    story.append(_remediation_severity_table(rem_metrics, policy))
     story.append(Spacer(1, 16))
 
     # ── 7. Recommendations ────────────────────────────────────────────────────
@@ -970,11 +1107,12 @@ def build_tech_overview_pdf() -> bytes:
     recs = []
     if sev_counts["critical"] > 0:
         recs.append(("IMMEDIATE", SEV_COLOR["critical"],
-            f"Remediate all {sev_counts['critical']} Critical findings within 24 hours. "
+            f"Remediate all {sev_counts['critical']} Critical findings within "
+            f"{sla_map['critical']} (SLA policy). "
             "Patch or apply compensating controls without delay."))
     if sev_counts["high"] > 0:
         recs.append(("URGENT", SEV_COLOR["high"],
-            f"Address {sev_counts['high']} High severity findings within 7 days. "
+            f"Address {sev_counts['high']} High severity findings within {sla_map['high']}. "
             "Prioritize by CVSS score and EPSS exploitation likelihood."))
     if sla_stats.get("overdue", 0) > 0:
         recs.append(("SLA BREACH", SEV_COLOR["critical"],
@@ -1052,6 +1190,13 @@ def build_executive_summary_pdf() -> bytes:
 
     asset_count   = Asset.query.count()
     active_assets = Asset.query.filter_by(status="active").count()
+
+    # Remediation metrics (spec 06): the last 90 days vs the 90 before.
+    from ..sla import get_sla_policy
+    from ..vuln_metrics import ADHERENCE_WARN_PCT
+    _now = datetime.now(timezone.utc)
+    sla_policy = get_sla_policy()
+    rem_m, rem_prev = _metrics_90d(_now)
 
     frameworks    = ComplianceFramework.query.all()
     all_risks     = RiskEntry.query.all()
@@ -1247,6 +1392,43 @@ def build_executive_summary_pdf() -> bytes:
             "SLA compliance is critical for audit readiness.", S["body"]))
     else:
         story.append(Paragraph("No vulnerability tickets tracked yet.", S["body"]))
+    story.append(Spacer(1, 10))
+
+    story.append(Paragraph("Remediation performance (last 90 days)", S["h3"]))
+
+    def _adh_col(v):
+        if v is None:
+            return SLATE
+        return GREEN if v >= ADHERENCE_WARN_PCT else SEV_COLOR["critical"]
+    def _tile_label(title, n, cur, prev, unit):
+        # title · n on one line, the change on the next (no awkward wraps)
+        return f"{title} · n={n}<br/>{_delta_label(cur, prev, unit)}"
+    perf_items = [
+        (_tile_label("MTTR (90 D)", rem_m["n"], rem_m["mttr"], rem_prev["mttr"], " d"),
+         _fmt_days(rem_m["mttr"]) if rem_m["n"] else "—", BRAND),
+        (_tile_label("SLA ADHERENCE (90 D)", rem_m["adherence_n"], rem_m["adherence"],
+                     rem_prev["adherence"], " pts"),
+         _fmt_pct(rem_m["adherence"]), _adh_col(rem_m["adherence"])),
+        (_tile_label("KEV ADHERENCE (90 D)", rem_m["kev_adherence_n"], rem_m["kev_adherence"],
+                     rem_prev["kev_adherence"], " pts"),
+         _fmt_pct(rem_m["kev_adherence"]), _adh_col(rem_m["kev_adherence"])),
+        (f"CLOSED (90 D)<br/>{_delta_label(rem_m['n'], rem_prev['n'], '')}",
+         str(rem_m["n"]), BRAND),
+    ]
+    story.append(_stat_grid([perf_items]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph(
+        f"<b>{rem_m['n']}</b> tickets patched in the last 90 days"
+        + (f" (median <b>{_fmt_days(rem_m['median'])}</b>; "
+           f"<b>{rem_m['closed_by_scan']}</b> verified fixed by a rescan, "
+           f"<b>{rem_m['closed_manual']}</b> closed by hand)" if rem_m["n"] else "")
+        + f". <b>{rem_m['open_overdue']}</b> open tickets are past their due date now. "
+        + "Only patched tickets count; accepted risks and ruled-out findings are not remediation.",
+        S["body"]))
+    story.append(Spacer(1, 6))
+    story.append(_remediation_severity_table(rem_m, sla_policy))
+    story.append(Spacer(1, 8))
+    story.extend(_backlog_trend_flowables(S, _now))
     story.append(Spacer(1, 16))
 
     # ── 6. Governance ─────────────────────────────────────────────────────────
@@ -1332,6 +1514,16 @@ def build_executive_summary_pdf() -> bytes:
         exec_recs.append(("PRIORITY 2", SEV_COLOR["high"],
             f"Review {sla_stat_cnt.get('overdue',0)} SLA-overdue vulnerabilities with asset owners. "
             "Establish accepted-risk documentation or emergency patches within 5 business days."))
+    for sev in SEV_ORDER:
+        bs = rem_m["by_severity"][sev]
+        n = bs["adherence_n"]
+        if n >= 1 and bs["adherence"] is not None and bs["adherence"] < ADHERENCE_WARN_PCT:
+            exec_recs.append(("SLA", SEV_COLOR["high"],
+                f"SLA adherence below {ADHERENCE_WARN_PCT}% for {sev.title()}: "
+                f"{bs['met']} of {n} {sev.title()} ticket{'s' if n != 1 else ''} patched in "
+                f"the last 90 days with a due date {'were' if n != 1 else 'was'} closed by it "
+                f"({bs['adherence']:.1f}%). Review staffing, patch windows or the SLA policy "
+                "for this severity."))
     if overall_compliance is not None and overall_compliance < 70:
         exec_recs.append(("COMPLIANCE", YELLOW,
             f"Compliance score of {overall_compliance}% is below the 70% threshold. "

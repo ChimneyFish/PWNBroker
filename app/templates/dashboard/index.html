@@ -56,6 +56,11 @@
    PWNBROKER DASHBOARD WIDGET SYSTEM
    ═══════════════════════════════════════════════════════════════════════════ */
 
+// Remediation KPI (spec 06): {mttr, adherence, n} over 90 days, or null.
+// Server-rendered, not part of /api/dashboard/widgets, so auto-refresh leaves it alone.
+const REMEDIATION_KPI = {{ (remediation_kpi if (remediation_kpi is defined and remediation_kpi) else none) | tojson }};
+const METRICS_URL = {{ (url_for('vulns.index') ~ 'metrics') | tojson }};
+
 // ── Widget definitions ────────────────────────────────────────────────────
 const WIDGET_DEFS = {
   // Stats
@@ -109,6 +114,11 @@ const WIDGET_DEFS = {
     icon: 'bi-shield-exclamation', color: '#c2410c', colorBg: 'rgba(251,146,60,0.12)',
     dataKey: 'paloalto_logs_today', link: '/threat/paloalto', desc: 'Threat log entries ingested today'
   },
+  'stat-remediation': {
+    cat: 'stats', title: 'Remediation (90d)', size: 'sm',
+    icon: 'bi-stopwatch', color: '#13798c', colorBg: 'rgba(19,121,140,0.12)',
+    desc: 'MTTR and SLA adherence over 90 days'
+  },
   // Charts
   'chart-severity': {
     cat: 'charts', title: 'Severity Breakdown', size: 'md',
@@ -150,7 +160,7 @@ const DEFAULT_LAYOUT = [
   'chart-severity', 'quick-actions',
   'table-scans',
   'table-findings',
-  'stat-paloalto-fw', 'stat-paloalto-logs',
+  'stat-paloalto-fw', 'stat-paloalto-logs', 'stat-remediation',
   'table-paloalto',
 ];
 
@@ -164,10 +174,26 @@ function destroyChart(id) {
 }
 
 // ── Layout persistence ────────────────────────────────────────────────────
+// Widgets added after a user saved a layout get placed once, then respect removal.
+const ADDED_WIDGETS = [['stat-remediation', 'stat-paloalto-logs', 'pb_dash_added_remediation']];
+
 function getLayout() {
   try {
     const s = localStorage.getItem(STORAGE_KEY);
-    if (s) return JSON.parse(s);
+    if (s) {
+      const layout = JSON.parse(s);
+      let changed = false;
+      ADDED_WIDGETS.forEach(([id, after, flag]) => {
+        if (localStorage.getItem(flag)) return;
+        localStorage.setItem(flag, '1');
+        if (layout.includes(id)) return;
+        const i = layout.indexOf(after);
+        if (i >= 0) layout.splice(i + 1, 0, id); else layout.push(id);
+        changed = true;
+      });
+      if (changed) localStorage.setItem(STORAGE_KEY, JSON.stringify(layout));
+      return layout;
+    }
   } catch {}
   return [...DEFAULT_LAYOUT];
 }
@@ -221,6 +247,33 @@ function buildStatWidget(id, def, data) {
       <div>
         <div class="stat-widget-val" style="color:${def.color}">${val}</div>
         <div class="stat-widget-label">${def.title}</div>
+      </div>
+      <div class="widget-icon-bg" style="background:${def.colorBg};color:${def.color}">
+        <i class="bi ${def.icon}"></i>
+      </div>
+    </div>
+  </a>`;
+  return wrapWidget(id, 'sm', widgetShell(id, def, html));
+}
+
+function buildRemediationWidget(id, def) {
+  const k = REMEDIATION_KPI || {};
+  const n = Number(k.n) || 0;
+  const num = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v);
+  const mttr = n ? num(k.mttr) : null;
+  const adh = n ? num(k.adherence) : null;
+  const adhColor = adh === null ? '#0b2a4f' : (adh >= 80 ? '#15803d' : '#c62828');
+  const fixes = `(${n} fix${n === 1 ? '' : 'es'})`;
+  const sub = !REMEDIATION_KPI ? 'Metrics not available'
+    : (!n ? 'No tickets patched in 90 days' : '');
+  const html = `<a href="${METRICS_URL}" class="no-underline block" id="dash-remediation">
+    <div class="flex items-center justify-between">
+      <div>
+        <div class="stat-widget-val" style="color:${def.color}">${mttr === null ? '—' : mttr.toFixed(1) + ' d'}${REMEDIATION_KPI ? ` <span style="font-size:0.72rem;font-weight:600;color:#5b7088">${fixes}</span>` : ''}</div>
+        <div class="stat-widget-label">MTTR 90d</div>
+        <div style="margin-top:6px;font-size:0.85rem;font-weight:700;color:${adhColor}">${adh === null ? '—' : adh.toFixed(1) + '%'}${REMEDIATION_KPI ? ` <span style="font-weight:600;color:#5b7088">${fixes}</span>` : ''}
+          <span style="font-size:0.68rem;font-weight:600;color:#5b7088;text-transform:uppercase;letter-spacing:0.08em">SLA adherence</span></div>
+        <div style="font-size:0.68rem;color:#64748b;margin-top:2px">${sub}</div>
       </div>
       <div class="widget-icon-bg" style="background:${def.colorBg};color:${def.color}">
         <i class="bi ${def.icon}"></i>
@@ -475,6 +528,7 @@ function buildWidget(id, data) {
     case 'stat-assets': case 'stat-soc':
     case 'stat-paloalto-fw': case 'stat-paloalto-logs':
       return buildStatWidget(id, def, data);
+    case 'stat-remediation':  return buildRemediationWidget(id, def);
     case 'chart-severity':    return buildSeverityChart(id, def, data);
     case 'chart-trend':       return buildTrendChart(id, def, data);
     case 'chart-vuln-target': return buildVulnTargetChart(id, def, data);

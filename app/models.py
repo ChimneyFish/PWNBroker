@@ -981,6 +981,73 @@ class VulnTicketRescan(db.Model):
                                           name="uq_vuln_ticket_rescan"),)
 
 
+class VulnRemediation(db.Model):
+    """One closed remediation cycle (spec 06): written by the before_flush
+    listener in app/vuln_metrics.py whenever a ticket moves from an active
+    status (open, in_progress) to patched, whatever the code path. A
+    resurfaced ticket patched again gets another row. The ticket's
+    attributes are snapshotted at close, so later edits don't rewrite
+    history. backfilled: written at upgrade from an already-patched ticket
+    (earlier cycles of that ticket are unknown).
+
+    History outlives the ticket: deleting a ticket or its target sets
+    ticket_id / target_id to NULL (ORM-side; SQLite FK enforcement is off)
+    and the row keeps counting. title / host_ip keep it readable."""
+    __tablename__ = "vuln_remediations"
+    id                = db.Column(db.Integer, primary_key=True)
+    ticket_id         = db.Column(db.Integer, db.ForeignKey("vuln_tickets.id", ondelete="SET NULL"),
+                                  nullable=True, index=True)
+    title             = db.Column(db.String(300))
+    severity          = db.Column(db.String(20))
+    cve_id            = db.Column(db.String(50))
+    target_id         = db.Column(db.Integer, db.ForeignKey("targets.id", ondelete="SET NULL"),
+                                  nullable=True)
+    host_ip           = db.Column(db.String(100))
+    is_kev            = db.Column(db.Boolean, nullable=False, default=False)
+    asset_criticality = db.Column(db.String(10))   # NULL: no asset record for the host
+    opened_at         = db.Column(db.DateTime, nullable=False)
+    resolved_at       = db.Column(db.DateTime, nullable=False, index=True)
+    due_date          = db.Column(db.DateTime)
+    due_date_source   = db.Column(db.String(10))   # "sla" | "manual"
+    days_to_resolve   = db.Column(db.Float, nullable=False)
+    met_sla           = db.Column(db.Boolean)      # NULL when there was no due date
+    resolved_by       = db.Column(db.String(10), nullable=False)   # "scan" | "manual"
+    resurfaced        = db.Column(db.Boolean, nullable=False, default=False)
+    backfilled        = db.Column(db.Boolean, nullable=False, default=False)
+    created_at        = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+
+    # No delete cascade: on a ticket/target delete the ORM nulls these FKs
+    # (default save-update cascade, no passive_deletes since SQLite doesn't
+    # enforce FKs here), so the history row stays.
+    ticket = db.relationship("VulnTicket", backref=db.backref("remediations", lazy="dynamic"))
+    target = db.relationship("Target", backref=db.backref("remediations", lazy="dynamic"))
+
+
+class VulnMetricsSnapshot(db.Model):
+    """The vuln backlog on one day (spec 06), written by the daily
+    vuln_metrics_snapshot job (upsert on day, the app-local date). Days
+    before the upgrade aren't reconstructed."""
+    __tablename__ = "vuln_metrics_snapshots"
+    id              = db.Column(db.Integer, primary_key=True)
+    day             = db.Column(db.Date, nullable=False, unique=True)
+    taken_at        = db.Column(db.DateTime, nullable=False)
+    open_critical   = db.Column(db.Integer, nullable=False, default=0)
+    open_high       = db.Column(db.Integer, nullable=False, default=0)
+    open_medium     = db.Column(db.Integer, nullable=False, default=0)
+    open_low        = db.Column(db.Integer, nullable=False, default=0)
+    open_info       = db.Column(db.Integer, nullable=False, default=0)
+    overdue         = db.Column(db.Integer, nullable=False, default=0)   # total
+    overdue_critical = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    overdue_high     = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    overdue_medium   = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    overdue_low      = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    overdue_info     = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    kev_open        = db.Column(db.Integer, nullable=False, default=0)
+    kev_overdue     = db.Column(db.Integer, nullable=False, default=0)
+    accepted_risk   = db.Column(db.Integer, nullable=False, default=0)
+    resurfaced_open = db.Column(db.Integer, nullable=False, default=0)
+
+
 class VulnSyncState(db.Model):
     """Singleton (id=1): when VulnTickets were last synced from ScanResults
     and what triggered it ("scan:<id>", "scheduled", "manual", "startup").

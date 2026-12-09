@@ -15,6 +15,10 @@
 <a href="{{ url_for('vulns.tickets') }}" class="btn btn-sm btn-outline-secondary">
   <i class="bi bi-arrow-left me-1"></i>Tickets
 </a>
+<a href="{{ url_for('vulns.index') }}metrics" class="btn btn-sm btn-outline-secondary" id="metrics-link"
+   title="MTTR, SLA adherence and backlog trends">
+  <i class="bi bi-graph-up me-1"></i>Metrics
+</a>
 {% endblock %}
 
 {% block content %}

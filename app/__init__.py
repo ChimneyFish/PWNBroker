@@ -106,6 +106,11 @@ def create_app(config_class=Config):
     from .grc.risk_acceptance import can_renew as _can_renew, accept_limits as _accept_limits
     app.jinja_env.globals["can_renew"] = _can_renew
 
+    # The ticket's assignee can't change its due date (ticket buttons'
+    # data-can-edit-due; the update JSON carries can_edit_due too).
+    from .routes.vulns import can_edit_due as _can_edit_due
+    app.jinja_env.globals["can_edit_due"] = _can_edit_due
+
     @app.context_processor
     def _risk_accept_limits():
         # Date-picker default / limit for every acceptance form (risk
@@ -121,6 +126,11 @@ def create_app(config_class=Config):
 
     from .local_dates import install_tz_cache_invalidation, app_tz as _cached_tz
     install_tz_cache_invalidation()
+
+    # Spec 06: record every active -> patched ticket transition (one
+    # before_flush listener covers every code path).
+    from .vuln_metrics import install_listener as _install_remediation_listener
+    _install_remediation_listener()
 
     @app.template_filter("localdt")
     def _localdt(dt, fmt="%b %d %H:%M"):
@@ -220,6 +230,7 @@ def create_app(config_class=Config):
         db.create_all()
         _migrate_vuln_ticket_scan_result_nullable(app)
         _migrate_columns(app)
+        _migrate_remediation_fks_nullable(app)
         _migrate_dedupe_assets(app)
         _migrate_indexes(app)
         _migrate_encrypt_secrets(app)
@@ -228,6 +239,7 @@ def create_app(config_class=Config):
         _migrate_unproven_tickets(app)
         if backfill_verdicts:
             _backfill_rescan_verdicts(app)   # once: the boot that adds the column
+        _backfill_remediations(app)          # spec 06; idempotent
         _seed_email_detection_rules(app)
         _seed_admin(app)
         _recover_orphaned_scans(app)
@@ -235,6 +247,56 @@ def create_app(config_class=Config):
         _start_scheduler(app)
 
     return app
+
+
+def _migrate_remediation_fks_nullable(app):
+    """Spec 06 (QA round 1): vuln_remediations.ticket_id was NOT NULL on
+    branch builds before history was made to outlive its ticket. Rebuild the
+    table with it nullable, keeping every row. No-op on a fresh install or
+    once done."""
+    from sqlalchemy import text
+    from .models import VulnRemediation
+    with db.engine.connect() as conn:
+        info = conn.execute(text("PRAGMA table_info(vuln_remediations)")).fetchall()
+        col = next((row for row in info if row[1] == "ticket_id"), None)
+        if not col or not col[3]:
+            return
+        conn.execute(text("ALTER TABLE vuln_remediations RENAME TO vuln_remediations_old"))
+        # SQLite keeps index names with the renamed table: drop them so
+        # create() below can make its own.
+        for (name,) in conn.execute(text(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name='vuln_remediations_old' AND sql IS NOT NULL")).fetchall():
+            conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+        conn.commit()
+    VulnRemediation.__table__.create(bind=db.engine)
+    with db.engine.connect() as conn:
+        old_cols = {row[1] for row in
+                    conn.execute(text("PRAGMA table_info(vuln_remediations_old)")).fetchall()}
+        cols = ", ".join(c.name for c in VulnRemediation.__table__.columns if c.name in old_cols)
+        conn.execute(text(f"INSERT INTO vuln_remediations ({cols}) "
+                          f"SELECT {cols} FROM vuln_remediations_old"))
+        conn.execute(text("DROP TABLE vuln_remediations_old"))
+        conn.commit()
+
+
+def _backfill_remediations(app):
+    """Spec 06: one backfilled VulnRemediation per already-patched ticket
+    that has none (idempotent; a no-op once done), and the title of rows
+    from before the title column. A failure is logged and never blocks
+    startup."""
+    from sqlalchemy import text
+    from .vuln_metrics import backfill_remediations
+    try:
+        db.session.execute(text(
+            "UPDATE vuln_remediations SET title = (SELECT COALESCE(t.title, t.vuln_name, t.cve_id) "
+            "FROM vuln_tickets t WHERE t.id = vuln_remediations.ticket_id) "
+            "WHERE title IS NULL AND ticket_id IS NOT NULL"))
+        db.session.commit()
+        backfill_remediations()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"Remediation metrics backfill failed: {e}")
 
 
 def _register_sso_providers(app):
@@ -447,6 +509,21 @@ def _migrate_columns(app):
             # _backfill_rescan_verdicts).
             ("rescan_verdict",         "VARCHAR(20)"),
             ("rescan_verdict_scan_id", "INTEGER"),
+        ],
+        # Spec 06: the ticket title snapshotted on the history row (kept
+        # readable after the ticket is deleted); filled from the ticket by
+        # _backfill_remediations.
+        "vuln_remediations": [
+            ("title", "VARCHAR(300)"),
+        ],
+        # Spec 06: per-severity overdue counts (the trend's severity filter).
+        # overdue stays the total. Old snapshot rows read 0 for these.
+        "vuln_metrics_snapshots": [
+            ("overdue_critical", "INTEGER NOT NULL DEFAULT 0"),
+            ("overdue_high",     "INTEGER NOT NULL DEFAULT 0"),
+            ("overdue_medium",   "INTEGER NOT NULL DEFAULT 0"),
+            ("overdue_low",      "INTEGER NOT NULL DEFAULT 0"),
+            ("overdue_info",     "INTEGER NOT NULL DEFAULT 0"),
         ],
         "assets": [
             # Existing devices become "medium" = ×100%: no SLA change.

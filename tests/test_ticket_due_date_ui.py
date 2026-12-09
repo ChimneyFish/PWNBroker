@@ -97,5 +97,6 @@ def test_static_js_escapes_and_guards():
     assert "errEl.textContent = msg" in js
     assert "fd.append('reset_due_date', '1')" in js and "fd.append('due_date', due)" in js
     # Lead decision: assigning always sends due_date (recorded as manual).
-    assert "const sendDue = !resetDue && (dueChanged || assigning());" in js
+    # (spec 06 follow-up: never while the due date is locked for the assignee)
+    assert "const sendDue = !locked && !resetDue && (dueChanged || assigning());" in js
     assert "else if (sendDue) fd.append('due_date', due);" in js

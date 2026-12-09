@@ -172,9 +172,25 @@ def register_jobs(app):
         coalesce=True,
         replace_existing=True,
     )
+    # Remediation metrics (spec 06): today's backlog snapshot, daily at 00:05
+    # in the app timezone (re-pinned with the GRC digest when that changes)
+    # and once a minute after startup (an upsert, so re-runs are harmless).
+    # License-gated; under TESTING tests call run_vuln_metrics_snapshot().
+    scheduler.add_job(
+        id=VULN_METRICS_JOB_ID,
+        func=licensed_job(app, _run_vuln_metrics_snapshot),
+        args=[app],
+        trigger=_vuln_metrics_trigger(app),
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
 
 
 RISK_ACCEPTANCE_JOB_ID = "risk_acceptance_expiry"
+VULN_METRICS_JOB_ID = "vuln_metrics_snapshot"
+VULN_METRICS_HOUR, VULN_METRICS_MINUTE = 0, 5
 GRC_DIGEST_JOB_ID = "grc_owner_digest"
 GRC_DIGEST_HOUR = 7
 
@@ -207,6 +223,38 @@ def reschedule_grc_digest(app):
             scheduler.reschedule_job(GRC_DIGEST_JOB_ID, trigger=_grc_digest_trigger(app))
     except Exception as e:
         app.logger.warning("Could not reschedule %s: %s", GRC_DIGEST_JOB_ID, e)
+
+
+def _vuln_metrics_trigger(app):
+    from zoneinfo import ZoneInfo
+    from apscheduler.triggers.cron import CronTrigger
+    return CronTrigger(hour=VULN_METRICS_HOUR, minute=VULN_METRICS_MINUTE,
+                       timezone=ZoneInfo(_app_tz_name(app)))
+
+
+def reschedule_vuln_metrics_snapshot(app):
+    """Re-pin the snapshot to 00:05 in the (possibly changed) app timezone.
+    Best effort, like reschedule_grc_digest."""
+    try:
+        if scheduler.get_job(VULN_METRICS_JOB_ID) is not None:
+            scheduler.reschedule_job(VULN_METRICS_JOB_ID, trigger=_vuln_metrics_trigger(app))
+    except Exception as e:
+        app.logger.warning("Could not reschedule %s: %s", VULN_METRICS_JOB_ID, e)
+
+
+def run_vuln_metrics_snapshot(app, now=None):
+    """The job body, callable directly (tests, manual runs)."""
+    from ..vuln_metrics import run_vuln_metrics_snapshot as _run
+    return _run(app, now)
+
+
+def _run_vuln_metrics_snapshot(app):
+    try:
+        run_vuln_metrics_snapshot(app)
+    except Exception as e:
+        with app.app_context():
+            db.session.rollback()
+        app.logger.error(f"Vuln metrics snapshot job failed: {e}")
 
 
 def _run_grc_owner_digest(app):
