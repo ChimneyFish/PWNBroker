@@ -145,8 +145,41 @@
         data-due-fixed="{{ '1' if (t.is_unproven or (t.status == 'patched' and t.patched_at)) else '' }}"
         data-accept-expires="{{ accepted_until_day(t) }}"
         data-can-edit-due="{{ ticket_can_edit_due(t) }}"
+        data-priority="{{ t.priority if (t.priority is defined and t.priority) else '' }}"
+        data-priority-reason="{{ t.priority_reason if (t.priority_reason is defined and t.priority_reason) else '' }}"
         title="{{ title }}" aria-label="{{ title }} #{{ t.id }}">
   <i class="bi bi-pencil"></i>
 </button>
 {%- endmacro %}
 
+
+{# Spec 07: Fix First priority (SSVC). Act and Attend are solid with white
+   text; Track* and Track are tinted so the urgency reads at a glance.
+   static/js/ticket_edit.js has the same table (PRIORITY_STYLES) for the modal.
+   Guarded with `is defined` so the templates render before the backend lands. #}
+{% set PRIORITY_STYLES = {
+  'act':        ('Act',    'background:#c62828;color:#fff'),
+  'attend':     ('Attend', 'background:#c2410c;color:#fff'),
+  'track_star': ('Track*', 'background:#fef3c7;color:#92400e;border:1px solid #f59e0b'),
+  'track':      ('Track',  'background:rgba(100,116,139,0.14);color:#475569'),
+} %}
+
+{% macro priority_badge(p, reason='', extra_class='') -%}
+{%- set st = PRIORITY_STYLES.get(p) -%}
+{%- if st -%}
+<span class="badge prio-badge prio-{{ p }}{% if extra_class %} {{ extra_class }}{% endif %}" data-priority="{{ p }}"
+      style="{{ st[1] }};font-size:0.62rem;white-space:nowrap"
+      title="Fix First: {{ st[0] }}{% if reason %} · {{ reason }}{% endif %}">{{ st[0] }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{# Priority column cell. NULL priority (resolved, ruled out, or not yet
+   computed) shows a dash. #}
+{% macro priority_cell(t) -%}
+{%- set p = t.priority if t.priority is defined else none -%}
+{%- set reason = t.priority_reason if (t.priority_reason is defined and t.priority_reason) else '' -%}
+<td id="prio-{{ t.id }}">
+  {% if p in PRIORITY_STYLES %}{{ priority_badge(p, reason) }}
+  {% else %}<span class="text-muted small" title="No Fix First priority: resolved, ruled out or not computed yet">—</span>{% endif %}
+</td>
+{%- endmacro %}

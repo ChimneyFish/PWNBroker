@@ -857,6 +857,13 @@ class VulnTicket(db.Model):
     # Cleared when the ticket reopens. Notes only carry the readable text.
     rescan_verdict         = db.Column(db.String(20))
     rescan_verdict_scan_id = db.Column(db.Integer)
+    # Fix First (spec 07): a ranking only, set by app.priority and nothing
+    # else. Never touches due_date / sla_days / status. NULL unless the
+    # ticket is open or in_progress.
+    priority        = db.Column(db.String(12))   # act | attend | track_star | track
+    priority_rank   = db.Column(db.Integer)      # sort key, higher = more urgent
+    priority_reason = db.Column(db.String(200))  # "Active exploitation (KEV) · automatable · …"
+    priority_at     = db.Column(db.DateTime)     # when the priority last changed
 
     scan_result = db.relationship("ScanResult",
                                   backref=db.backref("vuln_ticket", uselist=False))
@@ -921,6 +928,34 @@ class VulnTicket(db.Model):
             return False
         e = CVEEnrichment.query.filter_by(cve_id=self.cve_id).first()
         return bool(e and e.kev_listed)
+
+    @property
+    def priority_label(self):
+        """"Act" / "Attend" / "Track*" / "Track", or None."""
+        from .priority import PRIORITY_LABELS
+        return PRIORITY_LABELS.get(self.priority)
+
+    @property
+    def verification_label_key(self):
+        """"exploitable" | "confirmed" | "unverified" | None — the same label
+        the ticket's badge shows (vulns/_verification.html), as used by the
+        ?label= filter and the priority's verification weight."""
+        from .priority import ticket_label
+        return ticket_label(self)
+
+    @property
+    def priority_points(self):
+        """The four SSVC decision points behind the priority, each
+        {"value", "source"} — "cisa"|"estimated", mission "asset"|"estimated"
+        (see app.priority.compute_priority) — or None
+        for a ticket without a priority. Computed on read (a few queries), so
+        templates mustn't read it per row; the modal uses
+        GET /vulns/tickets/<id>/priority. A caller that does need it for many
+        tickets calls app.priority.attach_points first (one batch)."""
+        if "_priority_batch" in self.__dict__:
+            return self.__dict__["_priority_batch"].get(self.id)
+        from .priority import points_for
+        return points_for([self]).get(self.id)
 
     @property
     def is_resolved(self):
@@ -1280,6 +1315,13 @@ class MirrorCve(db.Model):
     cna_cvss           = db.Column(db.Float)
     cna_cvss_vector    = db.Column(db.String(100))
     cna_severity       = db.Column(db.String(16))
+    # CISA's SSVC decision points from the CISA-ADP container (spec 07),
+    # CVE.org-owned like the cna_* columns. NULL when CISA hasn't scored it.
+    # Added to existing mirrors by app/cve_mirror/schema.migrate_mirror_schema.
+    ssvc_exploitation     = db.Column(db.String(8))    # none | poc | active
+    ssvc_automatable      = db.Column(db.String(4))    # yes | no
+    ssvc_technical_impact = db.Column(db.String(8))    # partial | total
+    ssvc_updated          = db.Column(db.DateTime)     # CISA's SSVC timestamp
 
     @property
     def description(self):

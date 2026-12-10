@@ -89,3 +89,7 @@ Restore "Tamper-evident audit trail (SHA-256 hash chain, verifiable, optional sy
 - External notarisation / WORM storage.
 - Signing with the license key.
 - Forwarding anything other than audit entries.
+
+## Decisions after QA round 1 (user, 2026-12-09)
+- **Acknowledge, `unchained` findings only.** An admin-only POST `/activity/verify/ack` takes a finding and a reason. It appends a chained, forwarded `audit.verify_ack` entry pinned to {reason code, row id, digest of the row's content}. Verification then reports every finding (not just the first), skips only pinned matches, and shows "OK (N acknowledged exception(s))". A later change to the pinned row fails again. `hash_mismatch`, `gap` and `broken_link` can never be acknowledged.
+- **User-management actions are audited.** Deleting a user, changing a role, and enabling or disabling a user write audit entries (settings.py ~697/714/836, users.py ~57).

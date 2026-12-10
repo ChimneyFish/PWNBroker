@@ -15,6 +15,21 @@
         <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
       </div>
       <div class="modal-body">
+        {# Spec 07: read-only Fix First summary. Badge and reason come from the
+           edit button's data-priority*; ticket_edit.js fetches the decision
+           points from GET /vulns/tickets/<id>/priority when the modal opens. #}
+        <div class="mb-4 fix-first-panel" id="edit-fix-first"
+             style="display:none;background:rgba(11,42,79,0.03);border:1px solid var(--border-color);border-radius:6px;padding:8px 10px">
+          <div class="flex items-center gap-2 small">
+            <span class="font-semibold" style="color:#0b2a4f">Fix First:</span>
+            <span id="edit-prio-badge"></span>
+          </div>
+          <div class="text-muted mt-1" id="edit-prio-reason" style="font-size:0.72rem"></div>
+          <div class="text-muted mt-2" id="edit-prio-loading" style="font-size:0.7rem;display:none">
+            <i class="bi bi-hourglass-split me-1"></i>Loading decision points…
+          </div>
+          <table class="fix-first-points mt-2" id="edit-prio-points" style="display:none;font-size:0.72rem;width:100%"><tbody></tbody></table>
+        </div>
         <div class="mb-4">
           <label class="form-label small text-muted" for="edit-status">Status</label>
           <select id="edit-status" class="form-select form-select-sm" style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">

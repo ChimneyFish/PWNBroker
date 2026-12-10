@@ -131,6 +131,9 @@ def create_app(config_class=Config):
     # before_flush listener covers every code path).
     from .vuln_metrics import install_listener as _install_remediation_listener
     _install_remediation_listener()
+    # Spec 07: priority cleared/recomputed on every status transition.
+    from .priority import install_listener as _install_priority_listener
+    _install_priority_listener()
 
     @app.template_filter("localdt")
     def _localdt(dt, fmt="%b %d %H:%M"):
@@ -228,6 +231,8 @@ def create_app(config_class=Config):
         # the rescan verdict columns? (Then they're backfilled once below.)
         backfill_verdicts = _table_lacks_column("vuln_tickets", "rescan_verdict")
         db.create_all()
+        from .cve_mirror.schema import migrate_mirror_schema
+        migrate_mirror_schema()              # spec 07: SSVC columns on the mirror
         _migrate_vuln_ticket_scan_result_nullable(app)
         _migrate_columns(app)
         _migrate_remediation_fks_nullable(app)
@@ -574,6 +579,12 @@ def _migrate_columns(app):
             # _backfill_rescan_verdicts).
             ("rescan_verdict",         "VARCHAR(20)"),
             ("rescan_verdict_scan_id", "INTEGER"),
+            # Spec 07 (Fix First): derived ranking, filled by
+            # app.priority.recompute_priorities (first run ~1 min after start).
+            ("priority",        "VARCHAR(12)"),
+            ("priority_rank",   "INTEGER"),
+            ("priority_reason", "VARCHAR(200)"),
+            ("priority_at",     "DATETIME"),
         ],
         # Spec 06: the ticket title snapshotted on the history row (kept
         # readable after the ticket is deleted); filled from the ticket by
@@ -805,6 +816,9 @@ def _migrate_indexes(app):
         ("ix_risk_entries_status", "risk_entries", "status"),
         ("ix_risk_entries_acceptance_expires_at", "risk_entries", "acceptance_expires_at"),
         ("ix_jira_tickets_vuln_ticket_id", "jira_tickets", "vuln_ticket_id"),
+        # Spec 07: the ticket list's default sort and the priority filter.
+        ("ix_vuln_tickets_priority_rank", "vuln_tickets", "priority_rank"),
+        ("ix_vuln_tickets_priority", "vuln_tickets", "priority"),
     ]
     with db.engine.connect() as conn:
         for index_name, table, column in indexes:

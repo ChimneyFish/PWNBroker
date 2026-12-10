@@ -25,26 +25,37 @@
 {# Lifecycle filter (spec 03+04); backend ignores unknown values. #}
 {% set lc_filter = lifecycle_filter if (lifecycle_filter is defined and lifecycle_filter) else '' %}
 {% set lc_counts = lifecycle_counts if (lifecycle_counts is defined and lifecycle_counts) else {} %}
+{# Fix First (spec 07): priority / label filters and the sort. Priority is the
+   default sort, so only a non-default sort travels in the URL. #}
+{% set pr_filter = priority_filter if (priority_filter is defined and priority_filter) else '' %}
+{% set lb_filter = label_filter if (label_filter is defined and label_filter) else '' %}
+{% set cur_sort = sort if (sort is defined and sort) else 'priority' %}
+{% set pr_counts = priority_counts if (priority_counts is defined and priority_counts) else {} %}
+{% set keep = {'priority': pr_filter or None, 'label': lb_filter or None,
+               'sort': (None if cur_sort == 'priority' else cur_sort)} %}
+{% set keep_np = dict(keep, priority=None) %}
+{% set keep_nl = dict(keep, label=None) %}
+{% set keep_ns = dict(keep, sort=None) %}
 
 <!-- Filter bar -->
 <div class="form-card mb-6">
   <div class="flex flex-wrap gap-4 items-center">
     <span class="text-muted small font-semibold">STATUS</span>
     {% for s, label in [('open','Open'),('patched','Patched'),('accepted_risk','Accepted Risk'),('false_positive','False Positive'),('confirmed','Confirmed'),('unverified','Unverified'),('not_exploitable','Not Exploitable'),('all','All')] %}
-    <a href="{{ url_for('vulns.tickets', status=s, severity=sev_filter or None, lifecycle=lc_filter or None) }}"
+    <a href="{{ url_for('vulns.tickets', status=s, severity=sev_filter or None, lifecycle=lc_filter or None, **keep) }}"
        class="btn btn-sm {% if status_filter == s %}btn-primary{% else %}btn-outline-secondary{% endif %}">
       {{ label }}
     </a>
     {% endfor %}
     <span class="text-muted small font-semibold ms-4">SEVERITY</span>
     {% for sev in ['critical','high','medium','low'] %}
-    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=(None if sev_filter == sev else sev), lifecycle=lc_filter or None) }}"
+    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=(None if sev_filter == sev else sev), lifecycle=lc_filter or None, **keep) }}"
        class="btn btn-sm {% if sev_filter == sev %}btn-primary{% else %}btn-outline-secondary{% endif %}">
       {{ sev | title }}
     </a>
     {% endfor %}
     {% if sev_filter %}
-    <a href="{{ url_for('vulns.tickets', status=status_filter, lifecycle=lc_filter or None) }}" class="btn btn-sm btn-outline-secondary">
+    <a href="{{ url_for('vulns.tickets', status=status_filter, lifecycle=lc_filter or None, **keep) }}" class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-x"></i> Clear
     </a>
     {% endif %}
@@ -59,7 +70,7 @@
         ('rescan_verified', 'Rescan verified', '#13798c', 'check2-circle',          ('open','all','unverified','confirmed'), 'open')] %}
     {% set active = lc_filter == key %}
     {% set chip_status = status_filter if status_filter in statuses else fallback %}
-    <a href="{{ url_for('vulns.tickets', status=status_filter if active else chip_status, severity=sev_filter or None, lifecycle=None if active else key) }}"
+    <a href="{{ url_for('vulns.tickets', status=status_filter if active else chip_status, severity=sev_filter or None, lifecycle=None if active else key, **keep) }}"
        class="btn btn-sm lc-chip {% if active %}btn-primary{% else %}btn-outline-secondary{% endif %}"
        data-lifecycle="{{ key }}" {% if active %}aria-pressed="true"{% endif %}
        title="{% if active %}Remove this filter{% else %}Show only {{ label | lower }} tickets{% endif %}">
@@ -68,10 +79,50 @@
     </a>
     {% endfor %}
     {% if lc_filter %}
-    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=sev_filter or None) }}" class="btn btn-sm btn-outline-secondary">
+    <a href="{{ url_for('vulns.tickets', status=status_filter, severity=sev_filter or None, **keep) }}" class="btn btn-sm btn-outline-secondary">
       <i class="bi bi-x"></i> Clear
     </a>
     {% endif %}
+  </div>
+  {% set base = {'status': status_filter, 'severity': sev_filter or None, 'lifecycle': lc_filter or None} %}
+  <div class="flex flex-wrap gap-4 items-center mt-3" id="priority-filter">
+    <span class="text-muted small font-semibold" title="Fix First: CISA SSVC decision (exploitation, automatable, technical impact, mission)">FIX FIRST</span>
+    {% for key, label in [('act','Act'),('attend','Attend'),('track_star','Track*'),('track','Track')] %}
+    {% set active = pr_filter == key %}
+    {#- Only active tickets carry a priority: from a resolved status, a chip
+        moves the status filter to Open (like the lifecycle chips do). -#}
+    {% set chip_base = base if (active or status_filter in ('open','all','unverified','confirmed')) else dict(base, status='open') %}
+    <a href="{{ url_for('vulns.tickets', **dict(chip_base, **dict(keep_np, priority=None if active else key))) }}"
+       class="btn btn-sm prio-chip {% if active %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+       data-priority="{{ key }}" {% if active %}aria-pressed="true"{% endif %}
+       title="{% if active %}Remove this filter{% else %}Show only {{ label }} tickets{% endif %}">
+      {{ label }}
+      <span class="badge ms-1 prio-count" style="font-size:0.6rem;{% if active %}background:#fff;color:#0b2a4f{% else %}{{ tc.PRIORITY_STYLES[key][1] }}{% endif %}">{{ pr_counts.get(key, 0) }}</span>
+    </a>
+    {% endfor %}
+    {% if pr_filter %}
+    <a href="{{ url_for('vulns.tickets', **dict(base, **keep_np)) }}" class="btn btn-sm btn-outline-secondary">
+      <i class="bi bi-x"></i> Clear
+    </a>
+    {% endif %}
+    <span class="text-muted small font-semibold ms-4">LABEL</span>
+    {% for key, label in [('exploitable','Exploitable'),('confirmed','Confirmed'),('unverified','Unverified')] %}
+    {% set active = lb_filter == key %}
+    <a href="{{ url_for('vulns.tickets', **dict(base, **dict(keep_nl, label=None if active else key))) }}"
+       class="btn btn-sm label-chip {% if active %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+       data-label="{{ key }}" {% if active %}aria-pressed="true"{% endif %}
+       title="{% if active %}Remove this filter{% else %}Show only {{ label | lower }} findings{% endif %}">{{ label }}</a>
+    {% endfor %}
+    <span class="text-muted small font-semibold ms-auto">SORT</span>
+    <div class="flex gap-1" role="group" aria-label="Sort tickets" id="sort-toggle">
+      {% for key, label, icon in [('priority','Priority','sort-down'),('due','Due date','calendar-event')] %}
+      <a href="{{ url_for('vulns.tickets', **dict(base, **dict(keep_ns, sort=None if key == 'priority' else key))) }}"
+         class="btn btn-sm sort-opt {% if cur_sort == key %}btn-primary{% else %}btn-outline-secondary{% endif %}"
+         data-sort="{{ key }}" {% if cur_sort == key %}aria-pressed="true"{% endif %}>
+        <i class="bi bi-{{ icon }} me-1"></i>{{ label }}
+      </a>
+      {% endfor %}
+    </div>
   </div>
 </div>
 
@@ -112,6 +163,7 @@
   <table class="table table-dark table-hover mb-0" id="tickets-table">
     <thead>
       <tr>
+        <th>Priority</th>
         <th style="width:28%">Vulnerability</th>
         <th>CVE</th>
         <th>Device</th>
@@ -127,6 +179,7 @@
     <tbody>
       {% for t in tickets %}
       <tr id="row-{{ t.id }}" {% if t.sla_status == 'overdue' %}style="border-left:3px solid var(--critical)"{% elif t.sla_status == 'due_soon' %}style="border-left:3px solid #b45309"{% endif %}>
+        {{ tc.priority_cell(t) }}
         <td>
           <div class="font-semibold small">{{ (t.vuln_name or t.title) | truncate(80) }}</div>
           {{ vb.evidence_details(t.scan_result) }}
