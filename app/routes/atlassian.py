@@ -66,6 +66,8 @@ def jira_create(scan_id):
     parts = [f"{result['created']} ticket(s) created"]
     if result["skipped"]:
         parts.append(f"{result['skipped']} already ticketed")
+    if result.get("excluded"):
+        parts.append(f"{result['excluded']} accepted, ruled out or patched (not pushed)")
     if result["errors"]:
         parts.append(f"{len(result['errors'])} error(s)")
 

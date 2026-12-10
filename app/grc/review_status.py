@@ -64,7 +64,7 @@ KIND_ACCEPTANCE = "acceptance_expiry"   # RiskEntry.acceptance_expires_at (insta
 STATE_NO_EXPIRY = "no_expiry"
 DATE_ONLY_KINDS = (KIND_DUE_DATE, KIND_POLICY, KIND_RISK)
 
-AUTO_MARKER = "auto"   # same marker as grc/auto_assess.py
+AUTO_MARKER = "auto"   # substring of grc/auto_assess.AUTO_PREFIX ("[auto]")
 
 
 def _utc(dt):
@@ -117,8 +117,10 @@ def next_review_for(control, assessed_at):
 
 
 def is_manual_assessment(a):
-    """Same rule as auto_assess._is_manual: a human set it, i.e. it has an
-    assessor, or it isn't tagged [auto]."""
+    """A human set it, i.e. it has an assessor, or its notes don't mention
+    "auto". Deliberately looser than auto_assess._is_manual (which needs the
+    "[auto]" prefix before automation may overwrite a row): an ambiguous row
+    is protected from automation *and* never satisfies a due date."""
     if a is None or a.assessed_at is None:
         return False
     if a.assessed_by is not None:

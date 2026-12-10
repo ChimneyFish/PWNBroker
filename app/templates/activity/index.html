@@ -165,9 +165,11 @@ async function confirmClear() {
   fd.append('days', days);
   const res  = await fetch('/activity/clear', {method: 'POST', body: fd});
   const data = await res.json();
-  if (data.ok) {
+  if (res.ok && data.ok) {
     clearModal.hide();
     window.location.reload();
+  } else {
+    alert(data.error || 'Could not clear the audit log.');
   }
 }
 </script>

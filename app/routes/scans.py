@@ -252,7 +252,8 @@ def view(scan_id):
     results.sort(key=lambda r: severity_order.get(r.severity, 5))
     atlassian_cfg = AtlassianConfig.query.first()
     jira_enabled = bool(atlassian_cfg and atlassian_cfg.enabled and atlassian_cfg.jira_enabled)
-    existing_tickets = {t.result_id: t for t in scan.jira_tickets.all()}
+    from ..integrations.jira_client import jira_issues_for_results
+    existing_tickets = jira_issues_for_results(scan, results)
 
     # Findings already accepted as risk on this target, keyed by (host, cve-or-title), so a
     # re-appearing finding in a later scan shows as pre-accepted instead of being re-triaged

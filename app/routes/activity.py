@@ -52,14 +52,31 @@ def index():
     )
 
 
+# Shortest purge window an admin may pick (the UI's smallest option).
+MIN_PURGE_DAYS = 30
+
+
 @activity_bp.route("/clear", methods=["POST"])
 @login_required
 @admin_required
 def clear():
-    days = request.form.get("days", "90", type=int)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    days = request.form.get("days", 90, type=int)
+    # get(type=int) falls back to the default on a non-integer value; a
+    # value that was sent but isn't an integer must be rejected, not
+    # silently become 90.
+    if "days" in request.form and request.form.get("days", type=int) is None:
+        days = None
+    if days is None or days < MIN_PURGE_DAYS:
+        return jsonify(ok=False,
+                       error=f"days must be a whole number of at least {MIN_PURGE_DAYS}."), 400
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    except OverflowError:
+        return jsonify(ok=False, error="days is out of range."), 400
     deleted = AuditLog.query.filter(AuditLog.timestamp < cutoff).delete()
     db.session.commit()
     from ..audit import log_action
-    log_action("settings.general_save", detail=f"Cleared {deleted} audit log entries older than {days} days")
-    return jsonify(ok=True, deleted=deleted)
+    # Detail format is parsed by grc/auto_assess (audit-retention signal).
+    log_action("audit.purge", entity_type="audit_log",
+               detail=f"Purged {deleted} audit log entries older than {days} days")
+    return jsonify(ok=True, deleted=deleted, days=days)

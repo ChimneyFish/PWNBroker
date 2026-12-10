@@ -231,6 +231,7 @@ def create_app(config_class=Config):
         _migrate_vuln_ticket_scan_result_nullable(app)
         _migrate_columns(app)
         _migrate_remediation_fks_nullable(app)
+        _migrate_jira_fks_nullable(app)
         _migrate_dedupe_assets(app)
         _migrate_indexes(app)
         _migrate_encrypt_secrets(app)
@@ -240,6 +241,8 @@ def create_app(config_class=Config):
         if backfill_verdicts:
             _backfill_rescan_verdicts(app)   # once: the boot that adds the column
         _backfill_remediations(app)          # spec 06; idempotent
+        _backfill_jira_vuln_tickets(app)     # spec H2/B4; idempotent
+        _cleanup_auto_assessments(app)       # spec H2/B1+B2; idempotent
         _seed_email_detection_rules(app)
         _seed_admin(app)
         _recover_orphaned_scans(app)
@@ -278,6 +281,65 @@ def _migrate_remediation_fks_nullable(app):
                           f"SELECT {cols} FROM vuln_remediations_old"))
         conn.execute(text("DROP TABLE vuln_remediations_old"))
         conn.commit()
+
+
+def _migrate_jira_fks_nullable(app):
+    """QA H2-M1: jira_tickets.scan_id / result_id were NOT NULL with ON
+    DELETE CASCADE, so deleting a scan took its push history with it and
+    the next push opened a duplicate issue. Rebuild the table with both
+    nullable (ON DELETE SET NULL), keeping every row. Same pattern as
+    _migrate_remediation_fks_nullable. No-op on a fresh install or once
+    done."""
+    from sqlalchemy import text
+    from .models import JiraTicket
+    with db.engine.connect() as conn:
+        info = conn.execute(text("PRAGMA table_info(jira_tickets)")).fetchall()
+        notnull = {row[1] for row in info if row[3]}
+        if not ({"scan_id", "result_id"} & notnull):
+            return
+        conn.execute(text("ALTER TABLE jira_tickets RENAME TO jira_tickets_old"))
+        for (name,) in conn.execute(text(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name='jira_tickets_old' AND sql IS NOT NULL")).fetchall():
+            conn.execute(text(f'DROP INDEX IF EXISTS "{name}"'))
+        conn.commit()
+    JiraTicket.__table__.create(bind=db.engine)
+    with db.engine.connect() as conn:
+        old_cols = {row[1] for row in
+                    conn.execute(text("PRAGMA table_info(jira_tickets_old)")).fetchall()}
+        cols = ", ".join(c.name for c in JiraTicket.__table__.columns if c.name in old_cols)
+        conn.execute(text(f"INSERT INTO jira_tickets ({cols}) "
+                          f"SELECT {cols} FROM jira_tickets_old"))
+        conn.execute(text("DROP TABLE jira_tickets_old"))
+        conn.commit()
+    app.logger.info("Rebuilt jira_tickets with nullable scan_id/result_id")
+
+
+def _backfill_jira_vuln_tickets(app):
+    """Spec H2/B4: set jira_tickets.vuln_ticket_id on rows pushed before the
+    column existed, from the pushed result's ticket (the result's own link,
+    else the ticket with the same target + host + vuln, the identity
+    vuln_sync dedups on). Only NULL rows; a no-op once done. Never blocks
+    startup."""
+    try:
+        from .integrations.jira_client import backfill_vuln_ticket_ids
+        n = backfill_vuln_ticket_ids()
+        if n:
+            app.logger.info("Linked %d Jira issue(s) to their vuln ticket", n)
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"Jira vuln_ticket backfill failed: {e}")
+
+
+def _cleanup_auto_assessments(app):
+    """Spec H2/B1+B2: reset auto-assessments on controls no mapping covers
+    any more (manual rows untouched). Never blocks startup."""
+    try:
+        from .grc.auto_assess import cleanup_unmapped_auto_assessments
+        cleanup_unmapped_auto_assessments()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"Auto-assessment cleanup failed: {e}")
 
 
 def _backfill_remediations(app):
@@ -529,6 +591,11 @@ def _migrate_columns(app):
             # Existing devices become "medium" = ×100%: no SLA change.
             ("criticality", "VARCHAR(10) NOT NULL DEFAULT 'medium'"),
         ],
+        # Spec H2/B4: finding identity for Jira dedup; backfilled from the
+        # result's ticket by _backfill_jira_vuln_tickets.
+        "jira_tickets": [
+            ("vuln_ticket_id", "INTEGER REFERENCES vuln_tickets(id) ON DELETE SET NULL"),
+        ],
         "risk_entries": [
             ("vuln_ticket_id", "INTEGER"),
             # Spec 05 (time-boxed acceptance). No backfill: risks accepted
@@ -724,6 +791,7 @@ def _migrate_indexes(app):
         # The hourly risk_acceptance_expiry job filters on these two.
         ("ix_risk_entries_status", "risk_entries", "status"),
         ("ix_risk_entries_acceptance_expires_at", "risk_entries", "acceptance_expires_at"),
+        ("ix_jira_tickets_vuln_ticket_id", "jira_tickets", "vuln_ticket_id"),
     ]
     with db.engine.connect() as conn:
         for index_name, table, column in indexes:

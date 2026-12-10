@@ -433,15 +433,28 @@ class ConfluencePage(db.Model):
 class JiraTicket(db.Model):
     __tablename__ = "jira_tickets"
     id = db.Column(db.Integer, primary_key=True)
-    scan_id = db.Column(db.Integer, db.ForeignKey("scans.id", ondelete="CASCADE"), nullable=False)
-    result_id = db.Column(db.Integer, db.ForeignKey("scan_results.id", ondelete="CASCADE"), nullable=False)
+    # Push history outlives the scan (QA H2-M1): deleting a scan or result
+    # NULLs these, it never deletes the row, or the next push of the same
+    # finding would open a duplicate issue. The ORM does the NULLing (the
+    # backrefs below have no delete cascade); ON DELETE SET NULL is the
+    # same rule for when SQLite FK enforcement is on.
+    scan_id = db.Column(db.Integer, db.ForeignKey("scans.id", ondelete="SET NULL"), nullable=True)
+    result_id = db.Column(db.Integer, db.ForeignKey("scan_results.id", ondelete="SET NULL"), nullable=True)
+    # The finding's identity across scans (spec H2/B4): the VulnTicket the
+    # pushed result belongs to. NULL when the result had no ticket (dedup
+    # then falls back to target + host + vuln + port, see jira_client).
+    vuln_ticket_id = db.Column(db.Integer, db.ForeignKey("vuln_tickets.id", ondelete="SET NULL"),
+                               nullable=True, index=True)
     ticket_key = db.Column(db.String(50))          # e.g. SEC-42
     ticket_url = db.Column(db.String(512))
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
-    scan = db.relationship("Scan", backref=db.backref("jira_tickets", lazy="dynamic",
-                                                       cascade="all, delete-orphan"))
-    result = db.relationship("ScanResult", backref=db.backref("jira_tickets", lazy="dynamic",
-                                                               cascade="all, delete-orphan"))
+    # The backref makes an ORM delete of the ticket NULL this column (SQLite
+    # runs without FK enforcement, so ON DELETE SET NULL alone wouldn't, and
+    # a reused ticket id would then look "already pushed").
+    vuln_ticket = db.relationship("VulnTicket", foreign_keys=[vuln_ticket_id],
+                                  backref=db.backref("jira_issues", lazy="dynamic"))
+    scan = db.relationship("Scan", backref=db.backref("jira_tickets", lazy="dynamic"))
+    result = db.relationship("ScanResult", backref=db.backref("jira_tickets", lazy="dynamic"))
 
 
 # ── Threat Intelligence ────────────────────────────────────────────────────────
