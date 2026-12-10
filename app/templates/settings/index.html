@@ -89,6 +89,110 @@
     </div>
   </div>
 
+  <!-- ── Audit log: retention + syslog forwarding (spec 08) ── -->
+  {#- On a validation re-render (POST form=audit) show what the admin typed, not the saved values. -#}
+  {% set posted = request.form if request.method == 'POST' and request.form.get('form') == 'audit' else none %}
+  {% if posted %}
+    {% set sc = {'enabled': posted.get('syslog_enabled') == 'on', 'host': posted.get('syslog_host', ''),
+                 'port': posted.get('syslog_port', ''), 'protocol': posted.get('syslog_protocol', ''),
+                 'ca_path': posted.get('syslog_ca_path', ''), 'verify': posted.get('syslog_verify') == 'on',
+                 'facility': posted.get('syslog_facility', '')} %}
+    {% set ret_value = posted.get('audit_retention_days', '') %}
+    {% set saved_host = (syslog_cfg or {}).host %}
+  {% else %}
+    {% set sc = syslog_cfg or {} %}
+    {% set ret_value = retention_days or 365 %}
+    {% set saved_host = sc.host %}
+  {% endif %}
+  {% set sl_proto = sc.protocol or 'udp' %}
+  {% set sl_fac = sc.facility or 'local4' %}
+  {% set sl_protocols = syslog_protocols or ['udp', 'tcp', 'tls'] %}
+  {% set sl_facilities = syslog_facilities or ['local0','local1','local2','local3','local4','local5','local6','local7','user','auth','authpriv','daemon'] %}
+  <div class="col-12">
+    <div class="form-card" id="audit">
+      <h5 class="font-bold mb-1"><i class="bi bi-journal-check me-2" style="color:var(--accent)"></i>Audit Log</h5>
+      <p class="text-muted small mb-6">How long audit entries are kept, and an optional RFC 5424 syslog copy of every entry (including its sequence number and hash) for your SIEM.</p>
+
+      <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="form" value="audit">
+        <div class="row g-3 mb-6">
+          <div class="col-12 col-md-4">
+            <label class="form-label" for="audit_retention_days">Retention (days)</label>
+            <input type="number" name="audit_retention_days" id="audit_retention_days" class="form-control"
+                   min="{{ retention_min or 30 }}" step="1" required value="{{ ret_value }}">
+            <div class="form-text text-muted">Minimum {{ retention_min or 30 }}. Entries younger than this can't be cleared. PCI DSS 10.5.1 asks for 365.</div>
+          </div>
+        </div>
+
+        <div class="p-4 mb-4 rounded" style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+          <div class="form-check form-switch mb-4">
+            <input class="form-check-input" type="checkbox" name="syslog_enabled" id="syslog_enabled"
+                   {% if sc.enabled %}checked{% endif %}>
+            <label class="form-check-label font-semibold" for="syslog_enabled">Forward audit entries to syslog</label>
+          </div>
+          <div class="row g-3">
+            <div class="col-12 col-lg-5">
+              <label class="form-label" for="syslog_host">Host</label>
+              <input type="text" name="syslog_host" id="syslog_host" class="form-control font-monospace"
+                     value="{{ sc.host or '' }}" placeholder="siem.example.com" autocomplete="off">
+            </div>
+            <div class="col-6 col-lg-2">
+              <label class="form-label" for="syslog_port">Port</label>
+              <input type="number" name="syslog_port" id="syslog_port" class="form-control"
+                     min="1" max="65535" value="{{ sc.port if sc.port is not none and sc.port != '' else (6514 if sl_proto == 'tls' else 514) }}">
+            </div>
+            <div class="col-6 col-lg-2">
+              <label class="form-label" for="syslog_protocol">Protocol</label>
+              <select name="syslog_protocol" id="syslog_protocol" class="form-select">
+                {% for v in sl_protocols %}
+                <option value="{{ v }}" {% if sl_proto == v %}selected{% endif %}>{{ v | upper }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-12 col-lg-3">
+              <label class="form-label" for="syslog_facility">Facility</label>
+              <select name="syslog_facility" id="syslog_facility" class="form-select">
+                {% for f in sl_facilities %}
+                <option value="{{ f }}" {% if sl_fac == f %}selected{% endif %}>{{ f }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-12 col-lg-7">
+              <label class="form-label" for="syslog_ca_path">CA bundle path <span class="text-muted small">(TLS only, optional)</span></label>
+              <input type="text" name="syslog_ca_path" id="syslog_ca_path" class="form-control font-monospace"
+                     value="{{ sc.ca_path or '' }}" placeholder="/etc/ssl/certs/siem-ca.pem" autocomplete="off">
+              <div class="form-text text-muted">Leave blank to use the system trust store.</div>
+            </div>
+            <div class="col-12 col-lg-5 flex items-end">
+              <div class="form-check form-switch mb-2">
+                <input class="form-check-input" type="checkbox" name="syslog_verify" id="syslog_verify"
+                       {% if sc.verify is not defined or sc.verify is none or sc.verify %}checked{% endif %}>
+                <label class="form-check-label" for="syslog_verify">Verify server certificate (TLS)</label>
+              </div>
+            </div>
+          </div>
+          <div class="form-text text-muted mt-3">UDP can lose messages silently; use TCP or TLS where the SIEM supports it.</div>
+        </div>
+
+        <div class="flex items-center gap-3 flex-wrap">
+          <button type="submit" class="btn btn-primary"><i class="bi bi-check2 me-1"></i>Save Audit Settings</button>
+          {#- Tests the SAVED settings, so it follows the saved host, not the posted one. -#}
+          {% if saved_host %}
+          <button type="button" class="btn btn-outline-secondary" id="btn-syslog-test" data-url="/settings/syslog/test">
+            <i class="bi bi-send me-1"></i>Send test message
+          </button>
+          {% else %}
+          <button type="button" class="btn btn-outline-secondary" id="btn-syslog-test" disabled title="Save a syslog host first">
+            <i class="bi bi-send me-1"></i>Send test message
+          </button>
+          {% endif %}
+          <span id="syslog-test-result" class="small" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Left column: Email config -->
   <div class="col-lg-5">
     <div class="form-card mb-6">
@@ -1278,6 +1382,7 @@ echo "Paste these into PWNBroker -> Settings -> Email Security, then Save."</pre
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/audit_integrity.js') }}"></script>
 <script>
 // ── Live clock + timezone preview ─────────────────────────────────────────────
 const tzSelect  = document.getElementById('tz-select');

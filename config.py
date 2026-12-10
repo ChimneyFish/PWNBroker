@@ -107,6 +107,13 @@ class Config:
     # acceptance may run.
     RISK_ACCEPT_DEFAULT_DAYS = int(os.environ.get("RISK_ACCEPT_DEFAULT_DAYS", "90"))
     RISK_ACCEPT_MAX_DAYS = int(os.environ.get("RISK_ACCEPT_MAX_DAYS", "365"))
+    # Audit log integrity (spec 08). Retention floor: /activity/clear refuses
+    # to purge entries younger than this. Default 365 (PCI DSS 10.5.1),
+    # minimum 30; an admin can change it in Settings (the saved value wins).
+    AUDIT_RETENTION_DAYS = max(30, int(os.environ.get("AUDIT_RETENTION_DAYS", "365")))
+    # Syslog forwarding queue: entries waiting for the sender thread. When
+    # full, the oldest are dropped and counted.
+    AUDIT_SYSLOG_QUEUE_MAX = int(os.environ.get("AUDIT_SYSLOG_QUEUE_MAX", "10000"))
     # Optional external base URL (e.g. https://pwnbroker.example.com) so links
     # in notification emails are absolute. Unset = site-relative paths.
     APP_BASE_URL = os.environ.get("PWNBROKER_BASE_URL", "")

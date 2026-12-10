@@ -234,6 +234,9 @@ def create_app(config_class=Config):
         _migrate_jira_fks_nullable(app)
         _migrate_dedupe_assets(app)
         _migrate_indexes(app)
+        _start_audit_syslog(app)             # spec 08; off unless enabled. Before
+                                             # the chain migration so a rebuild entry is forwarded
+        _migrate_audit_chain(app)            # spec 08; before anything logs
         _migrate_encrypt_secrets(app)
         from .sla import seed_sla_policy
         seed_sla_policy()   # defaults = the old fixed SLA; before any ticket write
@@ -675,6 +678,16 @@ def _migrate_columns(app):
             ("anomaly_score",  "INTEGER"),
             ("anomaly_detail", "TEXT"),
         ],
+        "audit_logs": [
+            ("seq",       "INTEGER"),
+            ("prev_hash", "VARCHAR(64)"),
+            ("hash",      "VARCHAR(64)"),
+        ],
+        "audit_chain_state": [
+            ("last_verify_findings",     "TEXT"),
+            ("last_verify_acknowledged", "INTEGER DEFAULT 0"),
+            ("rebuilt_at",               "DATETIME"),
+        ],
         "sso_config": [
             ("saml_enabled",       "BOOLEAN DEFAULT 0"),
             ("saml_sp_entity_id",  "VARCHAR(512)"),
@@ -805,6 +818,11 @@ def _migrate_indexes(app):
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_asset_ip_target "
             "ON assets (ip_address, target_id)"
         ))
+        # Spec 08: the audit chain order. Same name create_all() uses for
+        # AuditLog.seq (unique=True, index=True). NULLs (unchained) allowed.
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_audit_logs_seq ON audit_logs (seq)"
+        ))
         conn.commit()
 
 
@@ -909,6 +927,19 @@ def _recover_orphaned_scans(app):
         scan.completed_at = now
     db.session.commit()
     app.logger.warning(f"Marked {len(orphaned)} orphaned 'running' scan(s) as failed after restart.")
+
+
+def _migrate_audit_chain(app):
+    """Spec 08: create the audit chain state (number pre-existing rows,
+    anchor the chain at the first new one). Idempotent."""
+    from .audit_chain import migrate_audit_chain
+    migrate_audit_chain()
+
+
+def _start_audit_syslog(app):
+    """Start the syslog forwarder when enabled (never under TESTING)."""
+    from .audit_syslog import configure
+    configure(app)
 
 
 def _start_scheduler(app):

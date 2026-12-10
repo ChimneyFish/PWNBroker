@@ -52,7 +52,7 @@ PwnBroker combines network scanning, vulnerability management, dependency auditi
 | **Asset Inventory** | Auto-discovered from scan results; tagging, grouping, per-asset quick scan, hostname and OS enrichment |
 | **Domain Monitoring** | crt.sh + DNSDumpster DNS enumeration, continuous change detection (new / changed / removed records) |
 | **Scheduled Jobs** | Cron-based recurring scans and reports with asset-group expansion at fire time |
-| **Audit Log** | Full audit trail: filterable log of every admin and user action |
+| **Audit Log** | Tamper-evident audit trail (SHA-256 hash chain, verifiable, optional syslog forwarding); filterable log of every admin and user action, with a configurable retention floor (default 365 days). See [`docs/syslog.md`](docs/syslog.md) |
 | **HTTPS** | Self-signed cert generated at install; upload a CA-signed cert in the UI with zero downtime |
 
 ---

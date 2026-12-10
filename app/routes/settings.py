@@ -183,12 +183,17 @@ def index():
             from ..scheduler.jobs import reschedule_grc_digest, reschedule_vuln_metrics_snapshot
             reschedule_grc_digest(current_app._get_current_object())
             reschedule_vuln_metrics_snapshot(current_app._get_current_object())
+            from ..scheduler.jobs import reschedule_audit_chain_verify
+            reschedule_audit_chain_verify(current_app._get_current_object())
 
             if ntp_warn:
                 flash(f"Timezone saved. NTP server could not be applied: {ntp_warn}", "warning")
             else:
                 flash("Time & NTP settings saved.", "success")
             return redirect(url_for("settings.index") + "#time")
+
+        if form == "audit":
+            return _save_audit_settings()
 
         if form == "threat":
             from ..models import IOCRecord
@@ -672,7 +677,8 @@ def user_add():
         return redirect(url_for("settings.index"))
 
     if role not in ("admin", "user"):
-        role = "user"
+        flash("Invalid role.", "danger")
+        return redirect(url_for("settings.index"))
 
     if User.query.filter((User.username == username) | (User.email == email)).first():
         flash("Username or email already exists.", "danger")
@@ -682,6 +688,9 @@ def user_add():
     u.set_password(password)
     db.session.add(u)
     db.session.commit()
+    from ..audit import log_action
+    log_action("user.create", entity_type="user", entity_id=u.id,
+               entity_name=username, detail=f"Role: {role}")
     flash(f"User '{username}' created with {role} role.", "success")
     return redirect(url_for("settings.index"))
 
@@ -694,11 +703,18 @@ def user_role(user_id):
     if u.id == current_user.id:
         flash("Cannot change your own role.", "warning")
         return redirect(url_for("settings.index"))
-    new_role = request.form.get("role", "user")
+    new_role = request.form.get("role", "")
     if new_role not in ("admin", "user"):
-        new_role = "user"
+        # QA-08 L-e: never silently demote on a bad value.
+        flash("Invalid role.", "danger")
+        return redirect(url_for("settings.index"))
+    old_role = u.role
     u.role = new_role
     db.session.commit()
+    if old_role != new_role:
+        from ..audit import log_action
+        log_action("user.role_change", entity_type="user", entity_id=u.id,
+                   entity_name=u.username, detail=f"Role changed from {old_role} to {new_role}")
     flash(f"'{u.username}' role updated to {new_role}.", "success")
     return redirect(url_for("settings.index"))
 
@@ -713,6 +729,10 @@ def user_toggle(user_id):
         return redirect(url_for("settings.index"))
     u.active = not u.active
     db.session.commit()
+    from ..audit import log_action
+    log_action("user.enable" if u.active else "user.disable", entity_type="user",
+               entity_id=u.id, entity_name=u.username,
+               detail=f"User {'enabled' if u.active else 'disabled'}")
     flash(f"'{u.username}' {'activated' if u.active else 'deactivated'}.", "success")
     return redirect(url_for("settings.index"))
 
@@ -847,8 +867,12 @@ def user_delete(user_id):
                                                            synchronize_session=False)
     VulnTicket.query.filter_by(assigned_to=u.id).update({"assigned_to": None},
                                                        synchronize_session=False)
+    uid, uname, urole = u.id, u.username, u.role
     db.session.delete(u)
     db.session.commit()
+    from ..audit import log_action
+    log_action("user.delete", entity_type="user", entity_id=uid, entity_name=uname,
+               detail=f"User deleted (role: {urole})")
     flash("User deleted.", "success")
     return redirect(url_for("settings.index"))
 
@@ -913,3 +937,160 @@ def backup_import():
         "success",
     )
     return redirect(url_for("settings.index") + "#backup")
+
+
+# ── Audit integrity: retention floor + syslog forwarding (spec 08) ────────────
+
+@settings_bp.context_processor
+def _audit_settings_context():
+    """retention_days, syslog_cfg, syslog_status, syslog_facilities and
+    retention_min for the settings page."""
+    if request.endpoint != "settings.index":
+        return {}
+    from flask import session
+    from ..audit_chain import get_retention_days, RETENTION_MIN_DAYS
+    from .. import audit_syslog
+    retention, syslog_cfg = get_retention_days(), audit_syslog.syslog_cfg_context()
+    # QA-08 L3: after a rejected save, show what the admin typed (once).
+    rejected = session.pop("audit_form_rejected", None)
+    if isinstance(rejected, dict):
+        retention = rejected.get("retention_days", retention)
+        syslog_cfg = dict(syslog_cfg, **{k: v for k, v in rejected.items()
+                                         if k in syslog_cfg})
+    return {
+        "retention_days": retention,
+        "retention_min": RETENTION_MIN_DAYS,
+        "syslog_cfg": syslog_cfg,
+        "syslog_status": audit_syslog.status_context(),
+        "syslog_facilities": audit_syslog.UI_FACILITIES,
+        "syslog_protocols": audit_syslog.PROTOCOLS,
+    }
+
+
+def _save_audit_settings():
+    """POST form=audit: audit_retention_days, syslog_enabled, syslog_host,
+    syslog_port, syslog_protocol, syslog_ca_path, syslog_verify,
+    syslog_facility. All-or-nothing: any invalid field saves nothing."""
+    from ..audit import log_action
+    from ..audit_chain import get_retention_days, RETENTION_MIN_DAYS
+    from ..models import AuditConfig
+    from .. import audit_syslog
+    from ..validators import is_valid_hostname_or_ip, is_valid_local_path
+    target = url_for("settings.index") + "#audit"
+    f = request.form
+
+    raw_days = (f.get("audit_retention_days") or "").strip()
+    try:
+        days = int(raw_days)
+    except ValueError:
+        days = None
+    if days is None or days < RETENTION_MIN_DAYS or days > 36500:
+        flash(f"Audit log retention must be a whole number of days, at least {RETENTION_MIN_DAYS}.",
+              "danger")
+        _keep_rejected_audit_form(raw_days, f.get("syslog_enabled") == "on",
+                                  (f.get("syslog_host") or "").strip(),
+                                  (f.get("syslog_port") or "").strip(),
+                                  (f.get("syslog_protocol") or "udp").strip().lower(),
+                                  (f.get("syslog_ca_path") or "").strip(),
+                                  f.get("syslog_verify") == "on",
+                                  (f.get("syslog_facility") or "").strip().lower())
+        return redirect(target)
+
+    enabled = f.get("syslog_enabled") == "on"
+    host = (f.get("syslog_host") or "").strip()
+    protocol = (f.get("syslog_protocol") or "udp").strip().lower()
+    facility = (f.get("syslog_facility") or audit_syslog.DEFAULT_FACILITY).strip().lower()
+    ca_path = (f.get("syslog_ca_path") or "").strip()
+    verify = f.get("syslog_verify") == "on"
+    raw_port = (f.get("syslog_port") or "").strip()
+    errors = []
+    if host and not is_valid_hostname_or_ip(host):
+        errors.append("Syslog host must be a hostname or an IP address.")
+    if enabled and not host:
+        errors.append("Syslog forwarding needs a host.")
+    if protocol not in audit_syslog.PROTOCOLS:
+        errors.append("Syslog protocol must be udp, tcp or tls.")
+    if facility not in audit_syslog.UI_FACILITIES:
+        errors.append("Unknown syslog facility.")
+    if raw_port:
+        port = int(raw_port) if raw_port.isdigit() else 0
+    else:
+        port = 6514 if protocol == "tls" else 514
+    if not 1 <= port <= 65535:
+        errors.append("Syslog port must be between 1 and 65535.")
+    if ca_path and not (is_valid_local_path(ca_path) and os.path.isfile(ca_path)):
+        errors.append("The TLS CA bundle must be an absolute path to an existing file.")
+    if errors:
+        for e in errors:
+            flash(e, "danger")
+        _keep_rejected_audit_form(raw_days, enabled, host, raw_port, protocol, ca_path,
+                                  verify, facility)
+        return redirect(target)
+
+    cfg = db.session.get(AuditConfig, 1)
+    if cfg is None:
+        cfg = AuditConfig(id=1)
+        db.session.add(cfg)
+    old_days = get_retention_days()
+    before = audit_syslog.syslog_cfg_context(cfg)
+    if days != old_days:          # QA-08 L4: an unchanged value keeps following the env default
+        cfg.retention_days = days
+    cfg.syslog_enabled = enabled
+    cfg.syslog_host = host
+    cfg.syslog_port = port
+    cfg.syslog_protocol = protocol
+    cfg.syslog_ca_path = ca_path or None
+    cfg.syslog_verify_cert = verify
+    cfg.syslog_facility = facility
+    cfg.syslog_app_name = cfg.syslog_app_name or audit_syslog.DEFAULT_APP_NAME
+    cfg.updated_at = datetime.now(timezone.utc)
+    db.session.commit()
+    after = audit_syslog.syslog_cfg_context(cfg)
+
+    if days != old_days:
+        log_action("settings.audit_retention", entity_type="audit_log",
+                   detail=f"Audit log retention floor changed from {old_days} to {days} days")
+    # Restart the forwarder first (it carries the queued backlog over), so
+    # the syslog_save entry itself goes to the new destination (QA-08 B3).
+    if before != after:
+        old_fw = audit_syslog.current_forwarder()
+        discarded = old_fw.queued if (old_fw is not None and not enabled) else 0
+        audit_syslog.configure(current_app._get_current_object())
+        state = "enabled" if enabled else "disabled"
+        log_action("settings.syslog_save", entity_type="audit_log",
+                   detail=f"Syslog forwarding {state}: {protocol}://{host or '-'}:{port}, "
+                          f"facility {facility}, verify certificate {'on' if verify else 'off'}"
+                          f"{', CA ' + ca_path if ca_path else ''}"
+                          f"{f'; {discarded} queued entries discarded' if discarded else ''}")
+    flash("Audit log settings saved.", "success")
+    return redirect(target)
+
+
+def _keep_rejected_audit_form(raw_days, enabled, host, raw_port, protocol, ca_path, verify,
+                              facility):
+    """Stash a rejected form=audit submission for the next settings render."""
+    from flask import session
+    session["audit_form_rejected"] = {
+        "retention_days": raw_days[:12], "enabled": bool(enabled), "host": host[:253],
+        "port": raw_port[:12], "protocol": protocol[:8], "ca_path": ca_path[:512],
+        "verify": bool(verify), "facility": facility[:16]}
+
+
+@settings_bp.route("/syslog/test", methods=["POST"])
+@login_required
+@admin_required
+def syslog_test():
+    """Send one test message with the SAVED syslog settings (works while
+    forwarding is disabled). JSON {ok, error}."""
+    from flask import jsonify
+    from ..audit import log_action
+    from .. import audit_syslog
+    cfg = audit_syslog.get_config()
+    if cfg is None or not cfg.syslog_host:
+        return jsonify(ok=False, error="Save a syslog host first."), 400
+    err = audit_syslog.send_test_message(cfg, user_id=current_user.id)
+    c = audit_syslog.syslog_cfg_context(cfg)
+    log_action("settings.syslog_test", entity_type="audit_log",
+               detail=f"Syslog test message to {c['protocol']}://{c['host']}:{c['port']}: "
+                      f"{'sent' if err is None else 'failed (' + err + ')'}")
+    return jsonify(ok=err is None, error=err)

@@ -993,7 +993,11 @@ Each entry records:
 
 The log is grouped by date. Hover over a timestamp to see the full date/time with seconds.
 
-Admins can clear the entire log with the **Clear Log** button. This is irreversible.
+**Integrity.** Every entry is linked into a SHA-256 hash chain. The integrity panel shows the chain status (OK / FAILED with the first bad entry / never verified), when it was last verified, where the chain starts, the retention floor, and the syslog forwarding status. **Verify now** re-checks the whole chain (at most once every 10 seconds). It is also checked nightly at 02:30, and a failure is logged and emailed to admins in the daily digest.
+
+**Retention.** Admins can purge entries older than a chosen number of days, but never below the retention floor (Settings → Audit log; 365 days by default, minimum 30). The purge is logged with a checkpoint, so the chain still verifies afterwards.
+
+Optional syslog forwarding (RFC 5424, UDP/TCP/TLS) sends a copy of every entry, including its hash, to your SIEM. See [`docs/syslog.md`](syslog.md) for the hash format, the message format and delivery details.
 
 ---
 
