@@ -41,6 +41,89 @@
   }
   function clearError() { errEl.style.display = 'none'; errEl.textContent = ''; }
 
+  // Fix First priority (spec 07). Same styles as priority_badge() in
+  // templates/vulns/_ticket_cells.html: keep the two in step.
+  const PRIORITY_STYLES = {
+    act:        ['Act',    'background:#c62828;color:#fff'],
+    attend:     ['Attend', 'background:#c2410c;color:#fff'],
+    track_star: ['Track*', 'background:#fef3c7;color:#92400e;border:1px solid #f59e0b'],
+    track:      ['Track',  'background:rgba(100,116,139,0.14);color:#475569'],
+  };
+  const POINT_LABELS = [
+    ['exploitation', 'Exploitation'], ['automatable', 'Automatable'],
+    ['technical_impact', 'Technical impact'], ['mission', 'Mission & well-being'],
+  ];
+  function priorityBadge(p, reason) {
+    const st = PRIORITY_STYLES[p];
+    if (!st) return '';
+    const title = `Fix First: ${st[0]}${reason ? ' · ' + reason : ''}`;
+    return `<span class="badge prio-badge prio-${escHtml(p)}" data-priority="${escHtml(p)}" style="${st[1]};font-size:0.62rem;white-space:nowrap" title="${escHtml(title)}">${escHtml(st[0])}</span>`;
+  }
+  // Where a decision point came from: CISA's SSVC data, an admin-set asset
+  // criticality (mission only), or an estimate from local data.
+  const POINT_SOURCES = {
+    cisa:      ['CISA',      'background:rgba(19,121,140,0.12);color:#13798c', "From CISA's SSVC data (CVE.org ADP)"],
+    asset:     ['Asset',     'background:rgba(29,78,216,0.10);color:#1d4ed8', "From the asset's criticality, set by an admin"],
+    estimated: ['estimated', 'background:rgba(180,83,9,0.12);color:#b45309',  'No CISA value: estimated from KEV, EPSS, CVSS, verification or the default criticality'],
+  };
+  function sourceTag(source) {
+    const st = POINT_SOURCES[source];
+    if (!st) return '';
+    return `<span class="badge point-src point-src-${source}" style="${st[1]};font-size:0.58rem" title="${escHtml(st[2])}">${st[0]}</span>`;
+  }
+  // state: 'loading' (points being fetched), 'ready' (points from the
+  // server, may be null) or 'error' (fetch failed: table hidden).
+  function renderFixFirst(p, reason, points, state) {
+    const panel = $('edit-fix-first');
+    if (!panel) return;
+    if (!PRIORITY_STYLES[p]) { panel.style.display = 'none'; return; }
+    panel.style.display = 'block';
+    $('edit-prio-badge').innerHTML = priorityBadge(p, reason);
+    $('edit-prio-reason').textContent = reason || '';
+    const loading = $('edit-prio-loading');
+    if (loading) loading.style.display = state === 'loading' ? '' : 'none';
+    const tbl = $('edit-prio-points');
+    const rows = [];
+    if (state === 'ready' && points && typeof points === 'object') {
+      POINT_LABELS.forEach(([key, label]) => {
+        const pt = points[key];
+        if (pt === undefined || pt === null) return;
+        // Either {value, source} or a bare value (source unknown).
+        const value = (typeof pt === 'object') ? pt.value : pt;
+        const source = (typeof pt === 'object') ? pt.source : '';
+        const tag = sourceTag(source);
+        rows.push(`<tr data-point="${escHtml(key)}"><td class="text-muted" style="padding:1px 8px 1px 0">${escHtml(label)}</td>`
+          + `<td class="font-semibold" style="padding:1px 8px 1px 0;color:#0b2a4f">${escHtml(String(value ?? '—').replace(/_/g, ' '))}</td>`
+          + `<td style="padding:1px 0;text-align:right">${tag}</td></tr>`);
+      });
+    }
+    tbl.tBodies[0].innerHTML = rows.join('');
+    tbl.style.display = rows.length ? '' : 'none';
+  }
+
+  // The decision points are fetched when the modal opens (not rendered per
+  // row, which slowed big ticket lists). Never blocks the rest of the modal;
+  // a stale response (another ticket opened meanwhile) is ignored.
+  let prioSeq = 0;
+  async function loadFixFirst(id, p, reason) {
+    const seq = ++prioSeq;
+    if (!PRIORITY_STYLES[p]) { renderFixFirst('', '', null, 'ready'); return; }
+    renderFixFirst(p, reason, null, 'loading');
+    let data = null;
+    try {
+      const res = await fetch(`/vulns/tickets/${encodeURIComponent(id)}/priority`,
+                              {headers: {Accept: 'application/json'}});
+      if (res.ok) data = await res.json();
+    } catch (_) { data = null; }
+    if (seq !== prioSeq) return;
+    if (data && data.ok) {
+      // The server's values are the fresher ones (a recompute may have run).
+      renderFixFirst(data.priority || '', data.priority_reason || '', data.priority_points, 'ready');
+    } else {
+      renderFixFirst(p, reason, null, 'error');
+    }
+  }
+
   function toggleJustification() {
     const isAccept = statusEl.value === 'accepted_risk';
     $('edit-notes-hint').style.display = isAccept ? 'block' : 'none';
@@ -121,6 +204,7 @@
     notesEl.value = '';
     dueEl.value = cur.due;
     if (acceptEl) acceptEl.value = cur.acceptExpires;
+    loadFixFirst(cur.id, d.priority || '', d.priorityReason || '');
     clearError();
     toggleJustification();
     syncDueLock();
@@ -302,6 +386,18 @@
     d.dueSource = data.due_date_source || 'sla';
     if (data.sla_reason !== undefined) d.slaReason = data.sla_reason || '';
     d.slaDays = cur.slaDays;
+    // Fix First (spec 07), when the save response carries it.
+    if (data.priority !== undefined) {
+      const p = data.priority || '';
+      const reason = data.priority_reason || '';
+      const prioCell = $(`prio-${id}`);
+      if (prioCell) {
+        prioCell.innerHTML = PRIORITY_STYLES[p] ? priorityBadge(p, reason)
+          : '<span class="text-muted small" title="No Fix First priority: resolved, ruled out or not computed yet">—</span>';
+      }
+      d.priority = p;
+      d.priorityReason = reason;
+    }
     // The assignee may have changed, and with it who can edit the due date.
     d.canEditDue = data.can_edit_due === true ? '1' : data.can_edit_due === false ? '0' : '';
   }

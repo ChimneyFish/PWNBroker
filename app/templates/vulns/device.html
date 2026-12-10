@@ -139,6 +139,7 @@
   <table class="table table-dark table-hover mb-0">
     <thead>
       <tr>
+        <th>Priority</th>
         <th>Vulnerability</th>
         <th>CVE</th>
         <th>CVSS</th>
@@ -153,6 +154,7 @@
     <tbody>
       {% for t in sev_tickets %}
       <tr id="row-{{ t.id }}" {% if t.sla_status == 'overdue' %}style="border-left:3px solid var(--critical)"{% elif t.sla_status == 'due_soon' %}style="border-left:3px solid #b45309"{% endif %}>
+        {{ tc.priority_cell(t) }}
         <td style="max-width:300px">
           <div class="small font-semibold" style="word-break:break-word">{{ t.vuln_name or t.title }}</div>
           {% if t.scan_type %}

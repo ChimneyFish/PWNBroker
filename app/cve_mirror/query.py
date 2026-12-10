@@ -288,3 +288,25 @@ def references(row):
     except ValueError:
         return []
     return [u for u in refs if isinstance(u, str) and u.lower().startswith(("https://", "http://"))]
+
+
+def ssvc_for(cve_ids):
+    """{cve_id: {"exploitation", "automatable", "technical_impact", "vector"}}
+    for the given CVEs in one query (spec 07, Fix First): CISA's SSVC points
+    (None where CISA hasn't scored the CVE) and the CVSS vector (NVD's, else
+    the CNA's) for the fallbacks. {} when the mirror can't be read — priority
+    then runs on its fallbacks."""
+    ids = sorted({(c or "").upper() for c in cve_ids if c})
+    if not ids:
+        return {}
+    try:
+        with _engine().connect() as conn:
+            rows = conn.execute(text(
+                "SELECT cve_id, ssvc_exploitation, ssvc_automatable, ssvc_technical_impact, "
+                "nvd_cvss_v3_vector, cna_cvss_vector FROM mirror_cves "
+                "WHERE cve_id IN (SELECT value FROM json_each(:ids))"),
+                {"ids": json.dumps(ids)}).all()
+    except Exception:
+        return {}
+    return {r[0]: {"exploitation": r[1], "automatable": r[2], "technical_impact": r[3],
+                   "vector": r[4] or r[5]} for r in rows}

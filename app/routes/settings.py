@@ -183,6 +183,8 @@ def index():
             from ..scheduler.jobs import reschedule_grc_digest, reschedule_vuln_metrics_snapshot
             reschedule_grc_digest(current_app._get_current_object())
             reschedule_vuln_metrics_snapshot(current_app._get_current_object())
+            from ..scheduler.jobs import reschedule_vuln_priority_refresh   # spec 07
+            reschedule_vuln_priority_refresh(current_app._get_current_object())
 
             if ntp_warn:
                 flash(f"Timezone saved. NTP server could not be applied: {ntp_warn}", "warning")

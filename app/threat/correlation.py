@@ -12,6 +12,8 @@ import json
 import logging
 from datetime import datetime, timezone, timedelta
 
+from sqlalchemy import func, or_
+
 from ..extensions import db
 
 log = logging.getLogger(__name__)
@@ -118,6 +120,55 @@ def has_corroborated_activity(host_ip: str, since: datetime | None = None) -> tu
     activity = find_host_activity(host_ip, since)
     strong = [a for a in activity if a["source"] != "IOCLookup"]
     return bool(strong), activity
+
+
+def corroborated_hosts(host_ips, since: datetime | None = None) -> set[str]:
+    """The subset of host_ips for which has_corroborated_activity() would be
+    True — a SOC case, a critical/high firewall signature or an endpoint
+    agent alert since `since` (default: 3 days) — in three queries however
+    many hosts (Fix First's batched lookup, spec 07). The weak IOCLookup-only
+    signal never counts, exactly as in has_corroborated_activity()."""
+    from ..models import SocCase, PaloAltoThreatLog, AgentAlert, EndpointAgent
+
+    hosts = sorted({h for h in host_ips if h})
+    if not hosts:
+        return set()
+    since = _aware(since) or (datetime.now(timezone.utc) - timedelta(days=3))
+    # Prefilter in SQL with a day of slack (stored datetimes are naive UTC,
+    # some written from aware values), then compare exactly in Python.
+    loose = (since - timedelta(days=1)).replace(tzinfo=None)
+    out = set()
+
+    # Each group also counts rows with a NULL timestamp: MAX() ignores NULLs,
+    # but find_host_activity counts such a row as recent.
+    for ioc, created, nulls in (db.session.query(SocCase.ioc, func.max(SocCase.created_at),
+                                                  func.count() - func.count(SocCase.created_at))
+                         .filter(SocCase.ioc.in_(hosts), SocCase.verdict.in_(_BAD_VERDICTS))
+                         .group_by(SocCase.ioc).all()):
+        # A case without created_at counts, like in find_host_activity.
+        if nulls or created is None or _aware(created) >= since:
+            out.add(ioc)
+
+    for src, dst, when, nulls in (db.session.query(PaloAltoThreatLog.src_ip, PaloAltoThreatLog.dst_ip,
+                                            func.max(PaloAltoThreatLog.time_generated),
+                                            func.count() - func.count(PaloAltoThreatLog.time_generated))
+                           .filter(PaloAltoThreatLog.severity.in_(("critical", "high")))
+                           .filter(PaloAltoThreatLog.src_ip.in_(hosts)
+                                   | PaloAltoThreatLog.dst_ip.in_(hosts))
+                           .filter(or_(PaloAltoThreatLog.time_generated.is_(None),
+                                       PaloAltoThreatLog.time_generated >= loose))
+                           .group_by(PaloAltoThreatLog.src_ip, PaloAltoThreatLog.dst_ip).all()):
+        if nulls or when is None or _aware(when) >= since:
+            out.update(h for h in (src, dst) if h in hosts)
+
+    for ip, when, nulls in (db.session.query(EndpointAgent.ip_address, func.max(AgentAlert.created_at),
+                                              func.count() - func.count(AgentAlert.created_at))
+                     .join(AgentAlert, AgentAlert.agent_db_id == EndpointAgent.id)
+                     .filter(EndpointAgent.ip_address.in_(hosts))
+                     .group_by(EndpointAgent.ip_address).all()):
+        if nulls or when is None or _aware(when) >= since:
+            out.add(ip)
+    return out
 
 
 def run_correlation() -> int:

@@ -186,8 +186,24 @@ def register_jobs(app):
         coalesce=True,
         replace_existing=True,
     )
+    # Fix First (spec 07): re-rank every active ticket daily at 03:30 in the
+    # app timezone (EPSS drifts, threat activity ages out) and once a minute
+    # after startup (fills priorities after the upgrade). Idempotent;
+    # license-gated; under TESTING tests call run_vuln_priority_refresh().
+    scheduler.add_job(
+        id=VULN_PRIORITY_JOB_ID,
+        func=licensed_job(app, _run_vuln_priority_refresh),
+        args=[app],
+        trigger=_vuln_priority_trigger(app),
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=1),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
 
 
+VULN_PRIORITY_JOB_ID = "vuln_priority_refresh"
+VULN_PRIORITY_HOUR, VULN_PRIORITY_MINUTE = 3, 30
 RISK_ACCEPTANCE_JOB_ID = "risk_acceptance_expiry"
 VULN_METRICS_JOB_ID = "vuln_metrics_snapshot"
 VULN_METRICS_HOUR, VULN_METRICS_MINUTE = 0, 5
@@ -240,6 +256,42 @@ def reschedule_vuln_metrics_snapshot(app):
             scheduler.reschedule_job(VULN_METRICS_JOB_ID, trigger=_vuln_metrics_trigger(app))
     except Exception as e:
         app.logger.warning("Could not reschedule %s: %s", VULN_METRICS_JOB_ID, e)
+
+
+def _vuln_priority_trigger(app):
+    from zoneinfo import ZoneInfo
+    from apscheduler.triggers.cron import CronTrigger
+    return CronTrigger(hour=VULN_PRIORITY_HOUR, minute=VULN_PRIORITY_MINUTE,
+                       timezone=ZoneInfo(_app_tz_name(app)))
+
+
+def reschedule_vuln_priority_refresh(app):
+    """Re-pin the Fix First refresh to 03:30 in the (possibly changed) app
+    timezone. Best effort, like reschedule_grc_digest."""
+    try:
+        if scheduler.get_job(VULN_PRIORITY_JOB_ID) is not None:
+            scheduler.reschedule_job(VULN_PRIORITY_JOB_ID, trigger=_vuln_priority_trigger(app))
+    except Exception as e:
+        app.logger.warning("Could not reschedule %s: %s", VULN_PRIORITY_JOB_ID, e)
+
+
+def run_vuln_priority_refresh(app):
+    """The job body, callable directly (tests, manual runs). Returns how
+    many tickets' priority changed."""
+    with app.app_context():
+        from ..priority import refresh_all
+        return refresh_all()
+
+
+def _run_vuln_priority_refresh(app):
+    try:
+        n = run_vuln_priority_refresh(app)
+        if n:
+            app.logger.info("Fix First refresh: %d ticket priority(ies) changed", n)
+    except Exception as e:
+        with app.app_context():
+            db.session.rollback()
+        app.logger.error(f"Fix First priority refresh failed: {e}")
 
 
 def run_vuln_metrics_snapshot(app, now=None):

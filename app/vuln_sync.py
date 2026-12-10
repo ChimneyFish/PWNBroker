@@ -345,6 +345,18 @@ def last_sync():
     return _utc(st.last_sync_at), st.last_sync_reason
 
 
+def _recompute_priorities_locked():
+    """Fix First (spec 07) after a pass: new, reopened and re-verified
+    tickets get their priority. Runs under the sync lock this pass holds.
+    Never fails the sync (the daily job catches up)."""
+    try:
+        from .priority import recompute_priorities
+        recompute_priorities(locked=True)
+    except Exception as e:
+        db.session.rollback()
+        log.error("Fix First recompute after ticket sync failed: %s", e)
+
+
 # ── public entry point ───────────────────────────────────────────────────────
 
 def sync_tickets(reason: str, wait: float = 0) -> dict:
@@ -385,6 +397,7 @@ def sync_tickets(reason: str, wait: float = 0) -> dict:
             except Exception:
                 db.session.rollback()
                 raise
+            _recompute_priorities_locked()
             totals["passes"] += 1
             for k in ("created", "updated", "reopened"):
                 totals[k] += counts[k]
