@@ -16,7 +16,27 @@ Batch 1: Bart, 2026-12-08. Ranked. Bugs in #1 verified by the lead.
 
 Deferred idea: cross-framework control mapping (L effort, needs licensed mapping data).
 
+## Proposed (batch 2: Bart, 2026-12-09; bugs verified by the lead)
+Bugs:
+- B1: auto-assess matches control ids by prefix, so "A.5.2" also hits A.5.23 (`grc/auto_assess.py:54`).
+- B2: auto-assess uses CIS v7 meanings against the seeded v8 controls (CIS-04 and CIS-08 wrong; MFA ignored; 3 mappings point at controls that aren't seeded).
+- B3: `/activity/clear` with days≤0 wipes the whole audit log, and a non-integer value returns a 500 (`routes/activity.py:59`).
+- B4: Jira creates duplicate issues on every rescan and pushes accepted / false-positive findings (`integrations/jira_client.py:126`).
+
+| # | Feature | Effort | Depends on |
+|---|---|---|---|
+| 7 | Fix First priority (SSVC from the mirror + KEV + EPSS + verification + criticality) | M | — |
+| 8 | Audit log integrity (hash chain, retention floor, syslog forward) | S–M | B3 |
+| 9 | Scheduled encrypted full backup + verified restore | M | — |
+| 10 | Continuous control monitoring v2 (real tests + evidence snapshots) | M | B1, B2 |
+| 11 | Jira two-way sync on VulnTickets (pull-based) | M | B4 |
+| 12 | Scan / verification coverage view | S | — |
+| 13 | Cross-framework crosswalk, CSF 2.0 hub (open mappings) | M | 10 |
+| 14 | Agent OS-package vuln detection (OSV distro data) | L | 7 |
+
 ## Approved
+Batch 2 (user, 2026-12-09): bugs B1–B4 first as a hardening round, then #7 Fix First, #8 Audit log integrity, #9 Encrypted full backup and #10 Control monitoring v2. Jira sync, the coverage view, the crosswalk and agent package vulns were not picked, so they stay proposed.
+
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
 ## Done (2026-12-09, #6)
