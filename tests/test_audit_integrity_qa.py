@@ -38,7 +38,7 @@ def test_qa_earliest_bad_seq_is_reported_when_several_faults(app):
         assert r["first_bad_seq"] == 3
 
 
-def test_qa_nulled_hash_is_unchained_at_that_row(app):
+def test_qa_nulled_in_chain_hash_is_hash_mismatch_at_that_row(app):
     with app.app_context():
         _log(app, 10)
         rid = db.session.execute(text("SELECT id FROM audit_logs WHERE seq = 5")).scalar()
@@ -329,3 +329,31 @@ def test_qa_user_management_actions_are_audited(app, admin_client):
             "SELECT action FROM audit_logs WHERE entity_type = 'user' AND entity_id = :i "
             "AND hash IS NOT NULL ORDER BY seq"), {"i": cid}).fetchall()]
     assert acts == ["user.create", "user.role_change", "user.disable", "user.enable", "user.delete"]
+
+
+def test_qa_spliced_self_valid_ack_does_not_hide_its_target(app):
+    import json
+    from app.audit_chain import write_unchained, row_digest, compute_hash, _ROW_SQL
+    with app.app_context():
+        _log(app, 8)
+        fid = write_unchained(action="user.delete", detail="forged history").id
+        row = db.session.execute(text(_ROW_SQL + "WHERE id = :i"), {"i": fid}).first()
+        pin = json.dumps({"code": "unchained", "row_id": fid, "seq": None,
+                          "digest": row_digest(row), "reason": "x"}, sort_keys=True)
+        k, kid, ts = db.session.execute(text("SELECT seq, id, timestamp FROM audit_logs "
+                                             "WHERE seq IS NOT NULL ORDER BY seq DESC "
+                                             "LIMIT 1 OFFSET 3")).first()
+        prev = db.session.execute(text("SELECT hash FROM audit_logs WHERE seq = :s"),
+                                  {"s": k - 1}).scalar()
+        f = {"seq": k, "timestamp": ts, "user_id": None, "ip_address": None,
+             "action": "audit.verify_ack", "entity_type": "audit_log", "entity_id": fid,
+             "entity_name": None, "detail": pin}
+        db.session.execute(text(
+            "UPDATE audit_logs SET user_id = NULL, ip_address = NULL, action = 'audit.verify_ack', "
+            "entity_type = 'audit_log', entity_id = :e, entity_name = NULL, detail = :d, hash = :h "
+            "WHERE id = :i"), {"e": fid, "d": pin, "h": compute_hash(prev, f), "i": kid})
+        db.session.commit()
+        r = _verify()
+        assert r["ok"] is False                    # the broken link is still caught
+        assert r["acknowledged"] == 0
+        assert fid in [x["id"] for x in r["findings"]]

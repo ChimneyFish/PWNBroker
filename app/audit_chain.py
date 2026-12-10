@@ -383,6 +383,7 @@ def verify_chain(full=False, batch=2000):
                     pins.add(pin)
 
     checked = 0
+    pending_pin = None
     expected_seq, prev = start, expected_prev     # prev None = unknown (after an unchained row)
     last_id = None
     cursor = start - 1
@@ -394,6 +395,13 @@ def verify_chain(full=False, batch=2000):
         for r in rows:
             checked += 1
             contiguous = r.seq == expected_seq
+            # An ack row's pin only counts once the NEXT link is proven too
+            # (QA-08 R3-L1): a forged ack spliced over a chained row can be
+            # made self-valid, but it can't also fix the following prev_hash.
+            if pending_pin is not None:
+                if contiguous and prev is not None and r.prev_hash == prev:
+                    pins.add(pending_pin)
+                pending_pin = None
             if not contiguous:
                 add("gap", expected_seq, r.id)    # id: the first row after the hole
             if r.hash is None:
@@ -406,13 +414,14 @@ def verify_chain(full=False, batch=2000):
                 if not _self_hash_ok(r):
                     add("hash_mismatch", r.seq, r.id)
                 else:
-                    pin = _ack_pin(r)
-                    if pin:
-                        pins.add(pin)
+                    pending_pin = _ack_pin(r) if (contiguous and prev is not None
+                                                  and r.prev_hash == prev) else None
                 if contiguous and prev is not None and r.prev_hash != prev:
                     add("broken_link", r.seq, r.id)
                 prev = r.hash
             expected_seq, cursor, last_id = r.seq + 1, r.seq, r.id
+    if pending_pin is not None and expected_seq > st.last_seq and prev == st.last_hash:
+        pins.add(pending_pin)                      # the head row: proven by the state's head hash
     if expected_seq <= st.last_seq:
         add("gap", expected_seq, last_id)          # tail truncated; id: last row before the hole
     elif prev is not None and prev != st.last_hash:
