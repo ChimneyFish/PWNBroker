@@ -177,6 +177,36 @@ function destroyChart(id) {
 // Widgets added after a user saved a layout get placed once, then respect removal.
 const ADDED_WIDGETS = [['stat-remediation', 'stat-paloalto-logs', 'pb_dash_added_remediation']];
 
+// ── Fix First "Act now" stat (spec 07) ── self-contained: registers its def,
+// default slot and one-time placement here; buildWidget() calls def.build.
+// Server-rendered like REMEDIATION_KPI; null when the route doesn't send it.
+const ACT_COUNT = {{ (act_count if (act_count is defined and act_count is not none) else none) | tojson }};
+const ACT_URL = {{ url_for('vulns.tickets', priority='act') | tojson }};
+WIDGET_DEFS['stat-act'] = {
+  cat: 'stats', title: 'Act now', size: 'sm',
+  icon: 'bi-lightning-charge-fill', color: '#c62828', colorBg: 'rgba(198,40,40,0.12)',
+  desc: 'Open tickets CISA SSVC says to fix first',
+  build: (id, def) => {
+    const n = (ACT_COUNT === null || isNaN(Number(ACT_COUNT))) ? null : Number(ACT_COUNT);
+    const sub = n === null ? 'Priority not available' : (n ? 'Fix First: act on these first' : 'Nothing needs immediate action');
+    const html = `<a href="${ACT_URL}" class="no-underline block" id="dash-act-now">
+      <div class="flex items-center justify-between">
+        <div>
+          <div class="stat-widget-val" style="color:${n ? def.color : '#0b2a4f'}">${n === null ? '—' : n}</div>
+          <div class="stat-widget-label">Act now</div>
+          <div style="font-size:0.68rem;color:#64748b;margin-top:2px">${sub}</div>
+        </div>
+        <div class="widget-icon-bg" style="background:${def.colorBg};color:${def.color}">
+          <i class="bi ${def.icon}"></i>
+        </div>
+      </div>
+    </a>`;
+    return wrapWidget(id, 'sm', widgetShell(id, def, html));
+  },
+};
+DEFAULT_LAYOUT.splice(DEFAULT_LAYOUT.indexOf('stat-critical') + 1, 0, 'stat-act');
+ADDED_WIDGETS.push(['stat-act', 'stat-critical', 'pb_dash_added_act']);
+
 function getLayout() {
   try {
     const s = localStorage.getItem(STORAGE_KEY);
@@ -522,6 +552,7 @@ function initAllCharts(data) {
 function buildWidget(id, data) {
   const def = WIDGET_DEFS[id];
   if (!def) return '';
+  if (def.build) return def.build(id, def, data);
   switch (id) {
     case 'stat-scans': case 'stat-running': case 'stat-targets':
     case 'stat-critical': case 'stat-high': case 'stat-agents':

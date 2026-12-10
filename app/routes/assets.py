@@ -180,6 +180,9 @@ def set_criticality(asset_id):
             asset.criticality = value
             db.session.flush()   # recompute sees the new value
             n = recompute_for_host(asset.ip_address)
+            # Fix First (spec 07): mission & well-being follows criticality.
+            from ..priority import recompute_priorities
+            recompute_priorities(host_ip=asset.ip_address, locked=True, commit=False)
             db.session.commit()
     except TicketLockTimeout:
         db.session.rollback()

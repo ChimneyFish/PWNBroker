@@ -251,6 +251,59 @@ def _cna_metric(containers):
     return None, None, None
 
 
+# CISA's SSVC decision points from the vulnrichment ADP (spec 07). Only the
+# container CISA publishes under this exact shortName counts: vulnrichment
+# has leaked test containers into records (issue #350), and other ADPs'
+# "other" metrics are not CISA's SSVC call.
+CISA_ADP_SHORTNAME = "CISA-ADP"
+_SSVC_POINTS = {
+    "exploitation": {"none": "none", "poc": "poc", "public poc": "poc",
+                     "public_poc": "poc", "active": "active"},
+    "automatable": {"yes": "yes", "no": "no"},
+    "technical impact": {"partial": "partial", "total": "total"},
+}
+_SSVC_COLS = {"exploitation": "ssvc_exploitation", "automatable": "ssvc_automatable",
+              "technical impact": "ssvc_technical_impact"}
+
+
+def parse_ssvc(adps):
+    """{"ssvc_exploitation", "ssvc_automatable", "ssvc_technical_impact",
+    "ssvc_updated"} from the CISA ADP container's SSVC metric, values
+    case-normalised (none|poc|active, yes|no, partial|total). All None when
+    the record has no CISA SSVC; an unknown option value is stored as None."""
+    out = {c: None for c in _SSVC_COLS.values()}
+    out["ssvc_updated"] = None
+    for adp in adps or []:
+        if not isinstance(adp, dict):
+            continue
+        meta = adp.get("providerMetadata") or {}
+        if not isinstance(meta, dict) or meta.get("shortName") != CISA_ADP_SHORTNAME:
+            continue
+        for m in adp.get("metrics") or []:
+            other = m.get("other") if isinstance(m, dict) else None
+            if not isinstance(other, dict) or str(other.get("type") or "").lower() != "ssvc":
+                continue
+            content = other.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            found = False
+            for opt in content.get("options") or []:
+                if not isinstance(opt, dict):
+                    continue
+                for k, v in opt.items():
+                    key = str(k).strip().lower()
+                    if key in _SSVC_POINTS:
+                        val = _SSVC_POINTS[key].get(str(v or "").strip().lower())
+                        if val:
+                            out[_SSVC_COLS[key]] = val
+                            found = True
+            if found:
+                out["ssvc_updated"] = (parse_dt(content.get("timestamp"))
+                                       or parse_dt(meta.get("dateUpdated")))
+                return out
+    return out
+
+
 def parse_cveorg(rec):
     meta = rec.get("cveMetadata", {}) or {}
     cve_id = meta.get("cveId", "")
@@ -282,5 +335,6 @@ def parse_cveorg(rec):
         "cna_cvss": score,
         "cna_cvss_vector": (vec or "")[:100] or None,
         "cna_severity": sev if sev in _SEVERITIES else _severity(score),
+        **parse_ssvc(adps),
     }
     return row, matches

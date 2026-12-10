@@ -48,7 +48,8 @@ _NVD_COLS = ("state", "published", "in_nvd", "nvd_status", "nvd_last_modified", 
              "nvd_cvss_v3", "nvd_cvss_v3_vector", "nvd_cvss_v2", "nvd_severity", "cwe_ids",
              "nvd_has_config", "references")
 _CVEORG_COLS = ("state", "published", "in_cveorg", "cveorg_updated", "assigner",
-                "cna_description", "cna_cvss", "cna_cvss_vector", "cna_severity")
+                "cna_description", "cna_cvss", "cna_cvss_vector", "cna_severity",
+                "ssvc_exploitation", "ssvc_automatable", "ssvc_technical_impact", "ssvc_updated")
 _MATCH_COLS = ("cve_id", "source", "part", "vendor", "product", "version",
                "v_start_incl", "v_start_excl", "v_end_incl", "v_end_excl")
 
@@ -91,6 +92,11 @@ def _engine():
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
+
+# During run_sync: {"ids": CVE ids tickets reference, "hit": those written}.
+# Bounded by the tickets' CVEs, never the whole mirror. One sync at a time
+# (file lock), so a module global is enough.
+_watch = None
 
 def _upsert_sql(cols):
     """Only the given source's columns are written on conflict. `published`
@@ -139,6 +145,10 @@ def store_batch(source, parsed):
     rows = [{"cve_id": r["cve_id"], **{c: _db_value(r.get(c)) for c in cols}} for r, _ in by_id.values()]
     match_rows = [m for _, ms in by_id.values() for m in ms]
     ids = list(by_id)
+    if _watch is not None:
+        # Ticket CVEs this sync rewrote: their Fix First priority is
+        # recomputed when the sync finishes (run_sync).
+        _watch["hit"].update(i for i in ids if i in _watch["ids"])
     with _engine().begin() as conn:
         conn.execute(_upsert_sql(cols), rows)
         for i in range(0, len(ids), 500):
@@ -424,6 +434,108 @@ def sync_cveorg(app, tmp, full=False, progress=None):
     return n
 
 
+# ── one-time SSVC backfill (spec 07) ────────────────────────────────────────
+
+_CVE_ID_RE = re.compile(r"^CVE-(\d{4})-(\d{4,7})\Z")   # \Z: no trailing newline
+_SSVC_BACKFILL_MAX = 5000       # records fetched per run; the rest next run
+_SSVC_BACKFILL_ATTEMPTS = 3     # runs with fetch failures before giving up
+
+
+def _cveorg_record_url(app, cve_id):
+    """Raw URL of one record in CVEProject/cvelistV5 — the same repository
+    (and host) the incremental CVE.org sync already reads, laid out as
+    cves/<year>/<n // 1000>xxx/<id>.json. None for a malformed id."""
+    m = _CVE_ID_RE.match(cve_id or "")
+    if not m:
+        return None
+    base = app.config.get("CVEORG_RECORD_BASE_URL") or \
+        app.config.get("CVEORG_DELTA_LOG_URL", "").rsplit("/", 1)[0]
+    if not base:
+        return None
+    return f"{base.rstrip('/')}/{m.group(1)}/{int(m.group(2)) // 1000}xxx/{cve_id}.json"
+
+
+def _ticket_cve_ids():
+    """Every CVE id a VulnTicket references (main DB, one query)."""
+    from ..extensions import db
+    from ..models import VulnTicket
+    return {c.upper() for (c,) in db.session.query(VulnTicket.cve_id)
+            .filter(VulnTicket.cve_id.isnot(None)).distinct().all() if c}
+
+
+def backfill_ssvc(app, session=None):
+    """Mirrors that predate the SSVC columns hold CVE.org records parsed
+    without them. Once (marker row "ssvc_backfill", queued by
+    schema.migrate_mirror_schema), re-read just the CVE.org records of the
+    CVEs tickets reference that still lack SSVC — one record each from
+    cvelistV5, never a full re-download — and store them through the normal
+    CVE.org upsert. The incremental sync fills in everything else over time.
+    Returns the number of records rewritten, or None when nothing is pending."""
+    from ..extensions import db
+    from ..models import MirrorSyncState
+    from .schema import SSVC_BACKFILL_SOURCE
+    st = db.session.get(MirrorSyncState, SSVC_BACKFILL_SOURCE)
+    if st is None or st.status not in ("pending", "error"):
+        return None
+    attempts = st.records or 0          # runs that hit fetch failures/errors
+    if attempts >= _SSVC_BACKFILL_ATTEMPTS:
+        _set_state(SSVC_BACKFILL_SOURCE, status="ok",
+                   message=f"SSVC backfill given up after {attempts} failed run(s)")
+        return None
+    # Counted as a failed run until it finishes (an exception leaves "error").
+    _set_state(SSVC_BACKFILL_SOURCE, status="running", records=attempts + 1,
+               message="re-reading CISA SSVC for the CVEs tickets reference")
+    wanted = _ticket_cve_ids()
+    missing = []
+    if wanted:
+        with _engine().connect() as conn:
+            missing = sorted(r[0] for r in conn.execute(text(
+                "SELECT cve_id FROM mirror_cves WHERE in_cveorg = 1 AND ssvc_exploitation IS NULL "
+                "AND ssvc_automatable IS NULL AND ssvc_technical_impact IS NULL "
+                "AND cve_id IN (SELECT value FROM json_each(:ids))"),
+                {"ids": json.dumps(sorted(wanted))}).all())
+    # Records without CISA SSVC stay NULL after a re-read: the cursor (last
+    # id done) keeps a run from re-reading them while more are left.
+    if st.cursor:
+        missing = [c for c in missing if c > st.cursor]
+    batch = missing[:_SSVC_BACKFILL_MAX]
+    session = session or requests.Session()
+    session.headers.update(_UA)
+    failed = 0
+
+    def _fetch():
+        nonlocal failed
+        for cve_id in batch:
+            url = _cveorg_record_url(app, cve_id)
+            if not url:
+                continue
+            try:
+                r = session.get(url, timeout=30)
+                r.raise_for_status()
+                rec = r.json()
+            except Exception as e:
+                failed += 1
+                log.warning("CVE mirror: SSVC backfill could not fetch %s: %s", cve_id, e)
+                continue
+            if (not isinstance(rec, dict) or not isinstance(rec.get("cveMetadata"), dict)
+                    or str(rec["cveMetadata"].get("cveId") or "").upper() != cve_id):
+                failed += 1
+                continue     # not the record we asked for: don't store it
+            yield rec
+
+    n = _store_stream("cveorg", _fetch(), parse_cveorg)
+    more = len(missing) > len(batch)
+    if failed:
+        attempts += 1
+    status = "pending" if more or (failed and attempts < _SSVC_BACKFILL_ATTEMPTS) else "ok"
+    _set_state(SSVC_BACKFILL_SOURCE, status=status, records=attempts, last_sync_at=_now(),
+               cursor=batch[-1] if more else None,
+               message=f"SSVC backfill: {n} record(s) re-read, {failed} failed"
+                       + (f", {len(missing) - len(batch)} left for the next run" if more else ""))
+    log.info("CVE mirror: SSVC backfill re-read %d record(s) (%d failed)", n, failed)
+    return n
+
+
 # ── entry point ──────────────────────────────────────────────────────────────
 
 _progress = {}
@@ -437,9 +549,15 @@ def run_sync(app, full=False, sources=("nvd", "cveorg", "msrc")):
     """Sync the mirror. Safe to call from a scheduler or a request thread;
     a second concurrent call raises SyncBusy. Each source is independent —
     one failing doesn't stop the other."""
+    global _watch
     results = {}
     with app.app_context():
         with _lock(app):
+            try:
+                _watch = {"ids": _ticket_cve_ids(), "hit": set()}
+            except Exception as e:      # never block a mirror sync on this
+                log.warning("CVE mirror: could not read ticket CVEs: %s", e)
+                _watch = None
             tmp = os.path.join(_data_dir(app), "cve_mirror_tmp")
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp, exist_ok=True)
@@ -465,8 +583,25 @@ def run_sync(app, full=False, sources=("nvd", "cveorg", "msrc")):
                         results[src] = e
                     finally:
                         _progress.pop(src, None)
+                if "cveorg" in sources and not isinstance(results.get("cveorg"), Exception):
+                    try:
+                        backfill_ssvc(app)
+                    except Exception as e:
+                        from ..extensions import db
+                        db.session.rollback()
+                        log.exception("CVE mirror: SSVC backfill failed")
+                        try:
+                            from .schema import SSVC_BACKFILL_SOURCE
+                            _set_state(SSVC_BACKFILL_SOURCE, status="error", message=str(e)[:500])
+                        except Exception:
+                            db.session.rollback()
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+                hit = sorted(_watch["hit"]) if _watch else []
+                _watch = None
             from .query import invalidate_caches
             invalidate_caches()
+            if hit:
+                from ..priority import on_cves_changed
+                on_cves_changed(hit)     # Fix First for the affected CVEs; never raises
     return results

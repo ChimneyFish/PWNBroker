@@ -178,14 +178,29 @@ def _lifecycle_counts():
             "rescan_verified": rescan or 0}
 
 
+# Spec 07: ?sort= values. "priority" (Fix First rank, then due date) is the
+# default when ?sort is absent or unknown; "due" is the old due-date order.
+TICKET_SORTS = ("priority", "due")
+
+
 @vulns_bp.route("/tickets")
 @login_required
 def tickets():
+    from ..priority import PRIORITIES, LABELS, ticket_label
     status_f = request.args.get("status", "open")
     sev_f    = request.args.get("severity", "")
     life_f   = request.args.get("lifecycle", "").strip()
     if life_f not in LIFECYCLE_FILTERS:
         life_f = ""   # unknown value: ignored
+    sort = request.args.get("sort", "").strip()
+    if sort not in TICKET_SORTS:
+        sort = "priority"
+    prio_f = request.args.get("priority", "").strip()
+    if prio_f not in PRIORITIES:
+        prio_f = ""   # unknown value: ignored
+    label_f = request.args.get("label", "").strip()
+    if label_f not in LABELS:
+        label_f = ""
 
     q = VulnTicket.query
     if status_f in ("open", "unverified", "confirmed"):
@@ -206,8 +221,15 @@ def tickets():
 
     # risk_entry batched: accepted_risk rows show "Accepted until" (spec 05).
     from sqlalchemy.orm import selectinload
-    all_tickets = (q.options(selectinload(VulnTicket.risk_entry))
-                   .order_by(VulnTicket.due_date.asc()).all())
+    # scan_result batched too: the label filter and badges read it per row.
+    if sort == "priority":
+        order = (VulnTicket.priority_rank.desc().nulls_last(),
+                 VulnTicket.due_date.asc(), VulnTicket.id.asc())
+    else:
+        order = (VulnTicket.due_date.asc(),)
+    all_tickets = (q.options(selectinload(VulnTicket.risk_entry),
+                             selectinload(VulnTicket.scan_result))
+                   .order_by(*order).all())
     if life_f:
         prop = "is_resurfaced" if life_f == "resurfaced" else life_f
         all_tickets = [t for t in all_tickets if getattr(t, prop)]
@@ -216,6 +238,17 @@ def tickets():
     elif status_f == "confirmed":
         all_tickets = [t for t in all_tickets
                        if t.scan_result and t.scan_result.verification_status == "installed"]
+    # Spec 07 label filter (Exploitable / Confirmed / Unverified badge).
+    if label_f:
+        all_tickets = [t for t in all_tickets if ticket_label(t) == label_f]
+    # Counts over every other filter, so each count is what that priority
+    # filter would list.
+    priority_counts = dict.fromkeys(PRIORITIES, 0)
+    for t in all_tickets:
+        if t.priority in priority_counts:
+            priority_counts[t.priority] += 1
+    if prio_f:
+        all_tickets = [t for t in all_tickets if t.priority == prio_f]
     users       = User.query.order_by(User.username).all()
 
     # Build enrichment lookup keyed by cve_id
@@ -234,6 +267,10 @@ def tickets():
                            kev_cves=_mark_kev(all_tickets),
                            lifecycle_filter=life_f,
                            lifecycle_counts=_lifecycle_counts(),
+                           sort=sort,
+                           priority_filter=prio_f,
+                           label_filter=label_f,
+                           priority_counts=priority_counts,
                            **_sync_context())
 
 
@@ -312,6 +349,7 @@ def _deny_due_change(t, what):
 def _ticket_update(ticket_id):
     from ..grc.risk_acceptance import (parse_acceptance_expiry, clear_acceptance,
                                        set_expiry, expiry_day)
+    from ..priority import priority_json
     t          = VulnTicket.query.get_or_404(ticket_id)
     new_status = request.form.get("status", "").strip()
     notes      = request.form.get("notes",  "").strip()
@@ -491,7 +529,24 @@ def _ticket_update(ticket_id):
         # Spec 05: the linked risk's accepted-until day while accepted_risk.
         "acceptance_expires": (expiry_day(t.risk_entry, tz)
                                if t.status == "accepted_risk" and t.risk_entry else None),
+        # Spec 07: Fix First (None once the ticket is resolved / ruled out).
+        **priority_json(t),
     })
+
+
+@vulns_bp.route("/tickets/<int:ticket_id>/priority")
+@login_required
+def ticket_priority(ticket_id):
+    """Spec 07: the ticket's Fix First priority as JSON (same keys as the
+    update response): {"ok", "id", "priority", "priority_label",
+    "priority_rank", "priority_reason", "priority_points"}. priority_points:
+    {exploitation, automatable, technical_impact, mission}, each {"value",
+    "source"}; source "cisa"|"estimated", for mission "asset"|"estimated".
+    The ticket modal fetches this when it opens (the list doesn't compute
+    points per row)."""
+    from ..priority import priority_json
+    t = VulnTicket.query.get_or_404(ticket_id)
+    return jsonify(ok=True, id=t.id, **priority_json(t))
 
 
 # ── Re-verify unproven findings against the live services ──────────────────
@@ -526,6 +581,9 @@ def _reverify_worker(app, ticket_ids):
                 for t, r in rows:
                     _apply_newer_evidence(t, r, now)
                 db.session.commit()
+                # Fix First (spec 07): a new verdict changes the label.
+                from ..priority import recompute_priorities
+                recompute_priorities([t for t, _ in rows], locked=True)
             _verify_state["summary"] = summary
         except Exception as e:  # pragma: no cover - surfaced on the page
             db.session.rollback()

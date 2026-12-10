@@ -44,4 +44,11 @@ def index():
         recent_scans=recent_scans,
         recent_vulns=recent_vulns,
         remediation_kpi=remediation_kpi,
+        # Spec 07: "Act now: N" -> /vulns/tickets?priority=act
+        act_count=_act_count(),
     )
+
+
+def _act_count():
+    from ..priority import active_counts
+    return active_counts()["act"]

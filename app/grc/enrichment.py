@@ -392,6 +392,8 @@ def enrich_all_cves(app=None):
                 stale.append(cve_id)
 
         if not stale:
+            from ..priority import on_cves_changed
+            on_cves_changed(all_cves)   # KEV may have changed; never raises
             return
 
         log.info("Enriching %d CVEs: %s", len(stale), stale)
@@ -440,6 +442,9 @@ def enrich_all_cves(app=None):
             if not from_mirror:
                 time.sleep(delay)
 
+        # Fix First (spec 07): EPSS/KEV/CVSS changed -> re-rank. Never raises.
+        from ..priority import on_cves_changed
+        on_cves_changed(all_cves)
         log.info("CVE enrichment complete.")
 
 
@@ -494,6 +499,10 @@ def enrich_scan_cves(cve_ids: list[str], app=None):
             # the post-scan sync creates them.
             from ..sla import on_kev_newly_listed
             on_kev_newly_listed(newly_listed)   # never raises
+        # Fix First (spec 07): open tickets for these CVEs (e.g. on other
+        # hosts) re-rank on the new EPSS/KEV. Never raises.
+        from ..priority import on_cves_changed
+        on_cves_changed(unique_ids)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
