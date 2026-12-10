@@ -34,11 +34,13 @@ Bugs:
 | 13 | Cross-framework crosswalk, CSF 2.0 hub (open mappings) | M | 10 |
 | 14 | Agent OS-package vuln detection (OSV distro data) | L | 7 |
 
+## Done (2026-12-10, #7)
+- **#7 Fix First priority**. Spec `specs/07-fix-first-priority.md`. It uses CISA's SSVC coordinator table (36 rows, verified by Linda against CERT/CC). Ranking only. Linda PASS WITH ISSUES; the 3 lows fixed by the lead. Committed `613a909`. Merged into main (2134 tests pass).
+
 ## Done (2026-12-09, H2)
 - **H2 hardening (B1–B4)**: spec `specs/H2-hardening-round-2.md`. Baloo built it; Linda PASS WITH ISSUES; M1 and L1–L3 fixed (L1 lead decision: RS.CO-02, ID.AM-02 and CIS-02 not auto-assessed). Suite 1745 passed. Committed `cdb23e1`. Merged into main 2026-12-09 (1745 tests pass).
 
 ## In build (2026-12-09)
-- **#7 Fix First**: spec `specs/07-fix-first-priority.md`. Branch `feat/07-fix-first`.
 - **#8 Audit log integrity**: spec `specs/08-audit-log-integrity.md`. Branch `feat/08-audit-integrity`. Built in parallel with #7, merged one after the other.
 
 ## Approved
