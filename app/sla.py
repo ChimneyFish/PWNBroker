@@ -81,6 +81,34 @@ def policy_snapshot(p):
     return {f: getattr(p, f) for f in POLICY_FIELDS}
 
 
+def policy_errors(src):
+    """Validate the posted policy. Returns (values, errors); values is only
+    complete when errors is empty. Every number is required."""
+    bounds = {**{f"days_{s}": DAYS_RANGE for s in SEVERITIES},
+              **{f"crit_pct_{c}": PCT_RANGE for c in CRITICALITIES},
+              "kev_days": KEV_DAYS_RANGE}
+    values, errors = {}, {}
+    for field, (lo, hi) in bounds.items():
+        raw = src.get(field)
+        raw = "" if raw is None else str(raw).strip()
+        # isascii: "²".isdigit() is True but int("²") fails.
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 6:
+            errors[field] = f"Enter a whole number from {lo} to {hi}."
+            continue
+        n = int(raw)
+        if not lo <= n <= hi:
+            errors[field] = f"Must be between {lo} and {hi}."
+            continue
+        values[field] = n
+    for field in ("kev_enabled", "kev_use_cisa_due"):
+        raw = src.get(field)
+        if isinstance(raw, bool):
+            values[field] = raw
+        else:
+            values[field] = str(raw or "").strip().lower() in ("1", "on", "true", "yes")
+    return values, errors
+
+
 def policy_from_values(values):
     """A detached, policy-like object (never added to the session)."""
     return SimpleNamespace(**values)

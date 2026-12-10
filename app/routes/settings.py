@@ -921,7 +921,7 @@ def backup_import():
     try:
         file_bytes = backup_file.read()
         payload = config_backup.decrypt_backup(file_bytes, passphrase)
-        summary = config_backup.restore_backup(payload)
+        summary = config_backup.restore_backup(payload, user_id=current_user.id)
     except config_backup.BackupError as e:
         flash(str(e), "danger")
         return redirect(url_for("settings.index") + "#backup")
@@ -930,14 +930,23 @@ def backup_import():
     log_action("settings.backup_import",
                 detail=f"Configuration backup restored: {summary}")
 
+    extras = []
+    if summary.get("audit_restored"):
+        extras.append("audit log settings")
+    if summary.get("sla_policy_restored"):
+        n = summary.get("tickets_recomputed", 0)
+        extras.append(f"SLA policy ({n} ticket due date{'s' if n != 1 else ''} recomputed)")
     flash(
         "Configuration restored — "
         f"{summary['configs_restored']} setting section(s), "
-        f"{summary['firewalls_created']} firewall(s) added / {summary['firewalls_updated']} updated, "
+        + (", ".join(extras) + ", " if extras else "")
+        + f"{summary['firewalls_created']} firewall(s) added / {summary['firewalls_updated']} updated, "
         f"{summary['targets_created']} target(s) added / {summary['targets_updated']} updated. "
         "Restart PwnBroker for all changes to take effect.",
         "success",
     )
+    for w in summary.get("warnings") or []:
+        flash(w, "warning")
     return redirect(url_for("settings.index") + "#backup")
 
 
