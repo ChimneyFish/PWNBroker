@@ -132,23 +132,18 @@ def _audit_st(app):
     return {_ctrl(c).assessment.status for c in ("CIS-08", "A.8.15", "DE.CM-03")}
 
 
+# Spec 08: the signal reads the retention floor (>= 90) and the last chain
+# verification instead of past purges.
 @pytest.mark.parametrize("days,expected", [(30, "partial"), (89, "partial"),
                                            (90, "compliant"), (365, "compliant")])
-def test_purge_window_boundaries(app, days, expected):
+def test_retention_floor_boundaries(app, days, expected):
+    from tests.test_h2_hardening import _set_retention, _verify_chain
     with app.app_context():
         _seed()
         _audit("auth.login")
-        _audit("audit.purge", f"Purged 4 audit log entries older than {days} days", days_ago=1)
+        _set_retention(days)
+        _verify_chain()
         assert _audit_st(app) == {expected}
-
-
-def test_legacy_cleared_entry_is_partial(app):
-    with app.app_context():
-        _seed()
-        _audit("auth.login")
-        _audit("settings.general_save", "Cleared 12 audit log entries older than 30 days",
-               days_ago=5)
-        assert _audit_st(app) == {"partial"}
 
 
 def test_only_auto_reset_entries_is_not_active(app):
@@ -161,12 +156,16 @@ def test_only_auto_reset_entries_is_not_active(app):
         assert _audit_st(app) == {"non_compliant"}
 
 
-def test_purge_via_http_drives_partial(app, admin_client):
+def test_low_floor_and_purge_via_http_drive_partial(app, admin_client):
+    from tests.test_h2_hardening import _set_retention, _verify_chain
     with app.app_context():
         _seed()
+        _set_retention(30)
         _audit("auth.login", days_ago=45)
+        _audit("auth.login")
     assert admin_client.post("/activity/clear", data={"days": "30"}).status_code == 200
     with app.app_context():
+        _verify_chain()          # the purge kept the chain verifiable
         assert _audit_st(app) == {"partial"}
 
 
@@ -174,8 +173,8 @@ def test_purge_via_http_drives_partial(app, admin_client):
 
 @pytest.mark.parametrize("value,code", [
     ("0", 400), ("-1", 400), ("29", 400), ("abc", 400), ("999999999", 400),
-    ("10000000000000000000000", 400), ("9" * 5000, 400), (" 30", 200),
-    ("30", 200), ("365", 200), ("3650", 200),
+    ("10000000000000000000000", 400), ("9" * 5000, 400), (" 365", 200),
+    ("30", 400), ("364", 400), ("365", 200), ("3650", 200),
 ])
 def test_purge_http_values(app, admin_client, value, code):
     r = admin_client.post("/activity/clear", data={"days": value})
@@ -185,7 +184,7 @@ def test_purge_http_values(app, admin_client, value, code):
 
 def test_purge_missing_days_defaults(app, admin_client):
     r = admin_client.post("/activity/clear", data={"other": "x"})
-    assert r.status_code == 200 and r.get_json()["days"] == 90
+    assert r.status_code == 200 and r.get_json()["days"] == 365
 
 
 def test_purge_anonymous_rejected(app, client):

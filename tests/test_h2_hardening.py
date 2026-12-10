@@ -155,10 +155,23 @@ def test_mfa_coverage_drives_identity_controls(app, mfa_flags, status, note):
         assert _ctrl("PR.AA-03").assessment is None
 
 
-def _audit(action, detail=None, days_ago=0):
-    from app.models import AuditLog
-    db.session.add(AuditLog(action=action, detail=detail,
-                            timestamp=_utcnow() - timedelta(days=days_ago)))
+def _audit(action, detail=None, days_ago=0, user_id=None):
+    # Spec 08: every audit row goes through the single chained writer.
+    from app.audit_chain import append_entry
+    append_entry(action=action, detail=detail, user_id=user_id,
+                 timestamp=_utcnow() - timedelta(days=days_ago))
+
+
+def _verify_chain():
+    from app.audit_chain import run_verification
+    assert run_verification(full=True)["ok"] is True
+
+
+def _set_retention(days):
+    from app.models import AuditConfig
+    cfg = db.session.get(AuditConfig, 1) or AuditConfig(id=1)
+    cfg.retention_days = days
+    db.session.add(cfg)
     db.session.commit()
 
 
@@ -176,35 +189,42 @@ def test_audit_logging_signal_compliant(app):
         from app.models import AuditLog
         AuditLog.query.delete()
         _audit("auth.login")
-        _audit("audit.purge", "Purged 12 audit log entries older than 90 days")
+        _verify_chain()
         a = _audit_status(app)
         assert a.status == "compliant" and a.notes.startswith("[auto] Audit logging active")
 
 
-def test_audit_logging_signal_short_purge_is_partial(app):
+# Spec 08 replaced the "purge under 90 days" rule: compliant needs a
+# retention floor >= 90 AND a passing last chain verification.
+
+def test_audit_logging_signal_low_retention_floor_is_partial(app):
     with app.app_context():
         _seed()
         _audit("auth.login")
-        _audit("audit.purge", "Purged 4 audit log entries older than 30 days", days_ago=10)
+        _set_retention(30)
+        _verify_chain()
         a = _audit_status(app)
-        assert a.status == "partial" and "30-day purge" in a.notes
+        assert a.status == "partial" and "retention floor is 30 days" in a.notes
 
 
-def test_audit_logging_signal_reads_legacy_clear_entries(app):
+def test_audit_logging_signal_never_verified_is_partial(app):
     with app.app_context():
         _seed()
         _audit("auth.login")
-        _audit("settings.general_save", "Cleared 7 audit log entries older than 60 days", days_ago=5)
-        assert _audit_status(app).status == "partial"
+        a = _audit_status(app)
+        assert a.status == "partial" and "not been verified" in a.notes
 
 
-def test_audit_logging_signal_ignores_empty_and_old_short_purges(app):
+def test_audit_logging_signal_failed_verification_is_partial(app):
+    from app.audit_chain import run_verification
     with app.app_context():
         _seed()
         _audit("auth.login")
-        _audit("audit.purge", "Purged 0 audit log entries older than 30 days")        # dropped nothing
-        _audit("audit.purge", "Purged 9 audit log entries older than 30 days", days_ago=120)
-        assert _audit_status(app).status == "compliant"
+        db.session.execute(text("UPDATE audit_logs SET detail = 'x' WHERE action = 'auth.login'"))
+        db.session.commit()
+        assert run_verification(full=True)["ok"] is False
+        a = _audit_status(app)
+        assert a.status == "partial" and "FAILED" in a.notes
 
 
 def test_audit_logging_signal_inactive_is_non_compliant(app):
@@ -382,29 +402,43 @@ def test_purge_rejects_bad_days(app, admin_client, value):
         assert AuditLog.query.filter_by(action="audit.purge").count() == 0
 
 
-def test_purge_deletes_older_entries_and_logs_audit_purge(app, admin_client):
+def _login_admin(app, client):
+    """Log in after the test wrote its (backdated) history: the chain is in
+    write order, and a purge only removes a prefix of it (spec 08)."""
+    from app.models import User
+    with app.app_context():
+        User.query.filter_by(username="admin").one().must_change_password = False
+        db.session.commit()
+    client.post("/login", data={"username": "admin", "password": "admin"})
+    return client
+
+
+def test_purge_deletes_older_entries_and_logs_audit_purge(app, client):
     from app.models import AuditLog
     with app.app_context():
+        _set_retention(30)
         _audit("auth.login", days_ago=45)
         _audit("auth.login", days_ago=10)
+    admin_client = _login_admin(app, client)
     r = admin_client.post("/activity/clear", data={"days": "30"})
     assert r.status_code == 200
     assert r.get_json() == {"ok": True, "deleted": 1, "days": 30}
     with app.app_context():
         e = AuditLog.query.filter_by(action="audit.purge").one()
-        assert e.detail == "Purged 1 audit log entries older than 30 days"
+        assert e.detail.startswith("Purged 1 audit log entries older than 30 days; seq ")
         assert e.user_id is not None
         assert AuditLog.query.filter(AuditLog.action == "settings.general_save",
                                      AuditLog.detail.like("%audit log%")).count() == 0
 
 
-def test_purge_defaults_to_90_days(app, admin_client):
-    from app.models import AuditLog
+def test_purge_defaults_to_the_retention_floor(app, client):
+    # Spec 08: a missing days value means the floor (default 365), not 90.
     with app.app_context():
+        _audit("auth.login", days_ago=400)
         _audit("auth.login", days_ago=100)
-        _audit("auth.login", days_ago=60)
+    admin_client = _login_admin(app, client)
     r = admin_client.post("/activity/clear", data={})
-    assert r.get_json() == {"ok": True, "deleted": 1, "days": 90}
+    assert r.get_json() == {"ok": True, "deleted": 1, "days": 365}
 
 
 def test_purge_is_admin_only(app, client):
@@ -436,10 +470,11 @@ def test_audit_purge_has_a_label():
         assert action in ACTION_LABELS and action in ACTION_ICONS
 
 
-def test_readme_no_longer_claims_tamper_evident():
+def test_readme_claims_tamper_evident_again_with_hash_chain():
+    # H2 removed the claim; spec 08 restores it now that it holds.
     readme = (ROOT / "README.md").read_text()
-    assert "Tamper-evident" not in readme
-    assert "Full audit trail" in readme
+    assert ("Tamper-evident audit trail (SHA-256 hash chain, verifiable, "
+            "optional syslog forwarding)") in readme
 
 
 # ═══ B4: Jira dedup across scans ═════════════════════════════════════════════
@@ -715,9 +750,8 @@ def test_l2_app_own_entries_do_not_count_as_activity(app, action):
         AuditLog.query.delete()
         admin = User.query.filter_by(username="admin").one()
         # Even when an admin clicked it, it's the app's own bookkeeping.
-        db.session.add(AuditLog(action=action, user_id=admin.id, timestamp=_utcnow(),
-                                detail="Purged 0 audit log entries older than 90 days"))
-        db.session.commit()
+        _audit(action, "Purged 0 audit log entries older than 90 days", user_id=admin.id)
+        _verify_chain()
         assert _audit_status(app).status == "non_compliant"
 
 
@@ -733,8 +767,8 @@ def test_l2_user_and_scan_activity_counts(app, action, with_user):
         _seed()
         AuditLog.query.delete()
         uid = User.query.filter_by(username="admin").one().id if with_user else None
-        db.session.add(AuditLog(action=action, user_id=uid, timestamp=_utcnow()))
-        db.session.commit()
+        _audit(action, user_id=uid)
+        _verify_chain()
         assert _audit_status(app).status == "compliant"
 
 
@@ -743,8 +777,7 @@ def test_l2_unattributed_system_entry_does_not_count(app):
     with app.app_context():
         _seed()
         AuditLog.query.delete()
-        db.session.add(AuditLog(action="settings.general_save", user_id=None, timestamp=_utcnow()))
-        db.session.commit()
+        _audit("settings.general_save")
         assert _audit_status(app).status == "non_compliant"
 
 

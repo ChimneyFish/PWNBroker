@@ -19,7 +19,6 @@ tests/test_h2_hardening.py pins against app/routes/grc/seed.py.
 """
 
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger(__name__)
@@ -28,7 +27,7 @@ AUTO_PREFIX = "[auto]"   # every note this job writes starts with this
 _OPEN_STATUSES = ("open", "in_progress")
 
 AUDIT_ACTIVE_DAYS = 7          # audit logging counts as active with entries this recent
-AUDIT_RETENTION_DAYS = 90      # a purge below this breaks retention (#8 adds a floor)
+AUDIT_RETENTION_DAYS = 90      # retention floor needed for compliant (spec 08)
 
 # Audit "activity" (QA H2-L2) counts only entries from user activity (a
 # user_id, or a login attempt) or from scans (scan.* and the scan-driven
@@ -37,14 +36,10 @@ AUDIT_RETENTION_DAYS = 90      # a purge below this breaks retention (#8 adds a 
 # scheduler's acceptance expiry. ("grc.assess" isn't an action the app logs
 # today; listed so it can never count if one is added under that name.)
 AUDIT_SELF_ACTIONS = ("audit.purge", "compliance.auto_reset", "assess.trigger",
-                      "grc.assess", "risk.acceptance_expired")
+                      "grc.assess", "risk.acceptance_expired",
+                      "audit.verify", "audit.verify_failed", "audit.verify_ack",
+                      "audit.chain_rebuilt")
 AUDIT_ACTIVITY_PREFIXES = ("auth.", "scan.", "vuln.")
-
-# Purge entries: "audit.purge" (spec H2/B3) and the older ones logged as
-# settings.general_save ("Cleared N audit log entries older than D days").
-_PURGE_RE = re.compile(r"^(?:Cleared|Purged) (\d+) audit log entries older than (\d+) days")
-_PURGE_ACTIONS = ("audit.purge", "settings.general_save")
-
 
 # ── Signal → control mapping ─────────────────────────────────────────────────
 # signal name → ((control_id, seeded control title), ...). Exact ids; every
@@ -221,32 +216,19 @@ def cleanup_unmapped_auto_assessments():
 
 
 def _audit_signals(db, now):
-    """(entries in the last AUDIT_ACTIVE_DAYS, shortest purge window under
-    90 days that dropped entries, within the last 90 days; else None)."""
-    from ..models import AuditLog
+    """(entries in the last AUDIT_ACTIVE_DAYS, effective retention floor in
+    days, last chain verification result: True/False/None = never)."""
+    from ..models import AuditLog, AuditChainState
+    from ..audit_chain import get_retention_days
     recent = AuditLog.query.filter(
         AuditLog.timestamp >= now - timedelta(days=AUDIT_ACTIVE_DAYS),
         AuditLog.action.notin_(AUDIT_SELF_ACTIONS),
         db.or_(AuditLog.user_id.isnot(None),
                *[AuditLog.action.like(p + "%") for p in AUDIT_ACTIVITY_PREFIXES]),
     ).count()
-    # A purge of N days can only drop entries younger than 90 days if
-    # N < 90, and only purges in the last 90 days can have dropped entries
-    # that would still be inside the window. A later purge can only remove
-    # that evidence by being short itself (new evidence) or by dropping
-    # entries already older than 90 days. Simple for now: #8 adds a floor.
-    short = None
-    for (detail,) in (db.session.query(AuditLog.detail)
-                      .filter(AuditLog.action.in_(_PURGE_ACTIONS))
-                      .filter(AuditLog.timestamp >= now - timedelta(days=AUDIT_RETENTION_DAYS))
-                      .all()):
-        m = _PURGE_RE.match(detail or "")
-        if not m:
-            continue
-        deleted, days = int(m.group(1)), int(m.group(2))
-        if deleted > 0 and days < AUDIT_RETENTION_DAYS:
-            short = days if short is None else min(short, days)
-    return recent, short
+    st = db.session.get(AuditChainState, 1)
+    chain_ok = st.last_verify_ok if (st is not None and st.last_verified_at is not None) else None
+    return recent, get_retention_days(), chain_ok
 
 
 def _collect_signals(db, Asset, VulnTicket, IOCRecord, ScheduledScan, Policy, User):
@@ -289,7 +271,7 @@ def _collect_signals(db, Asset, VulnTicket, IOCRecord, ScheduledScan, Policy, Us
     active_users    = active_user_q.count()
     mfa_users       = active_user_q.filter(User.mfa_enabled == True).count()   # noqa: E712
 
-    audit_recent, audit_short_purge = _audit_signals(db, now)
+    audit_recent, audit_retention, audit_chain_ok = _audit_signals(db, now)
 
     return {
         "assets":             asset_count,
@@ -305,7 +287,8 @@ def _collect_signals(db, Asset, VulnTicket, IOCRecord, ScheduledScan, Policy, Us
         "active_users":       active_users,
         "mfa_users":          mfa_users,
         "audit_recent":       audit_recent,
-        "audit_short_purge":  audit_short_purge,
+        "audit_retention_days": audit_retention,
+        "audit_chain_ok":     audit_chain_ok,
     }
 
 
@@ -372,21 +355,28 @@ def _signal_results(s):
                                 "[auto] No active scheduled scans. Configure recurring scans for continuous monitoring.")
 
     # ── Audit logging + retention ─────────────────────────────────────────────
+    # Spec 08: compliant only with a retention floor of at least 90 days AND
+    # a passing last chain verification; otherwise partial.
     recent = s.get("audit_recent", 0)
-    short = s.get("audit_short_purge")
+    retention = s.get("audit_retention_days") or 0
+    chain_ok = s.get("audit_chain_ok")
+    active = f"Audit logging active ({recent} entries in the last {AUDIT_ACTIVE_DAYS} days)"
     if recent <= 0:
         out["audit_logging"] = ("non_compliant",
                                 f"[auto] No audit log entries in the last {AUDIT_ACTIVE_DAYS} days.")
-    elif short is not None:
-        out["audit_logging"] = ("partial",
-                                f"[auto] Audit logging active ({recent} entries in the last "
-                                f"{AUDIT_ACTIVE_DAYS} days), but entries younger than "
-                                f"{AUDIT_RETENTION_DAYS} days were purged ({short}-day purge).")
-    else:
+    elif retention >= AUDIT_RETENTION_DAYS and chain_ok is True:
         out["audit_logging"] = ("compliant",
-                                f"[auto] Audit logging active ({recent} entries in the last "
-                                f"{AUDIT_ACTIVE_DAYS} days); no purge below "
-                                f"{AUDIT_RETENTION_DAYS}-day retention.")
+                                f"[auto] {active}; {retention}-day retention floor; "
+                                f"hash chain verified.")
+    else:
+        gaps = []
+        if retention < AUDIT_RETENTION_DAYS:
+            gaps.append(f"retention floor is {retention} days (needs {AUDIT_RETENTION_DAYS})")
+        if chain_ok is False:
+            gaps.append("the last hash chain verification FAILED")
+        elif chain_ok is None:
+            gaps.append("the hash chain has not been verified yet")
+        out["audit_logging"] = ("partial", f"[auto] {active}, but {' and '.join(gaps)}.")
 
     # ── Policies ──────────────────────────────────────────────────────────────
     if s["active_policies"] >= 3:

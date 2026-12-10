@@ -40,6 +40,9 @@ def new():
         if not username or not email or not password:
             flash("All fields required.", "danger")
             return render_template("users/new.html")
+        if role not in ("admin", "user"):
+            flash("Invalid role.", "danger")
+            return render_template("users/new.html"), 400
         if User.query.filter((User.username == username) | (User.email == email)).first():
             flash("Username or email already exists.", "danger")
             return render_template("users/new.html")
@@ -64,6 +67,9 @@ def toggle(user_id):
         return redirect(url_for("users.index"))
     u.active = not u.active
     db.session.commit()
+    log_action("user.enable" if u.active else "user.disable", entity_type="user",
+               entity_id=u.id, entity_name=u.username,
+               detail=f"User {'enabled' if u.active else 'disabled'}")
     flash(f"User {'activated' if u.active else 'deactivated'}.", "success")
     return redirect(url_for("users.index"))
 
@@ -172,5 +178,8 @@ def mfa_require_toggle(user_id):
     u = User.query.get_or_404(user_id)
     u.mfa_required = not u.mfa_required
     db.session.commit()
+    log_action("user.mfa_require" if u.mfa_required else "user.mfa_unrequire",
+               entity_type="user", entity_id=u.id, entity_name=u.username,
+               detail=f"MFA {'required' if u.mfa_required else 'no longer required'}")
     flash(f"MFA {'now required' if u.mfa_required else 'no longer required'} for {u.username}.", "success")
     return redirect(url_for("users.index"))

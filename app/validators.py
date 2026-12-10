@@ -40,6 +40,20 @@ def is_valid_github_repo(value):
     return bool(_GITHUB_REPO_RE.match(value))
 
 
+def is_valid_hostname_or_ip(value):
+    """A single IP address or an RFC-1123 hostname (no CIDR, no port, no
+    scheme): for outbound endpoints such as the syslog receiver."""
+    value = (value or "").strip()
+    if not value or len(value) > 253:
+        return False
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        pass
+    return bool(_HOSTNAME_RE.match(value))
+
+
 def is_valid_local_path(value):
     """Accept a non-empty absolute filesystem path. Existence/is-directory is
     checked separately at scan time, not here — an admin may add the target

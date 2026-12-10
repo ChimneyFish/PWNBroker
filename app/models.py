@@ -1565,8 +1565,65 @@ class AuditLog(db.Model):
     entity_id   = db.Column(db.Integer)
     entity_name = db.Column(db.String(200))
     detail      = db.Column(db.Text)
+    # Hash chain (spec 08, app/audit_chain.py). seq is the chain order (ids
+    # can be reused by SQLite); NULL seq/hash = an unchained row, which
+    # verification reports. Rows from before the upgrade have a seq but no
+    # hash and sit below AuditChainState.anchor_seq.
+    seq         = db.Column(db.Integer, unique=True, index=True)
+    prev_hash   = db.Column(db.String(64))
+    hash        = db.Column(db.String(64))
 
     actor = db.relationship("User", foreign_keys=[user_id])
+
+
+class AuditChainState(db.Model):
+    """Singleton (id=1): head of the audit hash chain, where the verifiable
+    chain starts, and the last verification result. last_seq/last_hash are
+    only advanced by a guarded UPDATE (WHERE last_seq = expected)."""
+    __tablename__ = "audit_chain_state"
+    id          = db.Column(db.Integer, primary_key=True)
+    last_seq    = db.Column(db.Integer, nullable=False, default=0)
+    last_hash   = db.Column(db.String(64), nullable=False)
+    # First row of the verifiable chain and the prev_hash it must carry
+    # (genesis on a fresh/upgraded DB, the purge checkpoint after a purge).
+    anchor_seq  = db.Column(db.Integer, nullable=False, default=1)
+    anchor_hash = db.Column(db.String(64), nullable=False)
+    anchored_at = db.Column(db.DateTime)
+    # Last verified position (incremental verification resumes here).
+    verified_seq  = db.Column(db.Integer)
+    verified_hash = db.Column(db.String(64))
+    last_verified_at  = db.Column(db.DateTime)
+    last_verify_ok    = db.Column(db.Boolean)
+    last_verify_error = db.Column(db.Text)
+    last_verify_reason  = db.Column(db.String(20))
+    last_verify_bad_seq = db.Column(db.Integer)
+    last_verify_bad_id  = db.Column(db.Integer)
+    last_verify_checked = db.Column(db.Integer)
+    # All findings of the last verification (JSON list, capped) and how many
+    # acknowledged exceptions it skipped (QA-08 B2 / ack addendum).
+    last_verify_findings = db.Column(db.Text)
+    last_verify_acknowledged = db.Column(db.Integer, default=0)
+    # Sticky: set when the state row had to be rebuilt; never cleared by a
+    # verification (QA-08 B1).
+    rebuilt_at = db.Column(db.DateTime)
+
+
+class AuditConfig(db.Model):
+    """Singleton: audit retention floor and syslog forwarding (spec 08).
+    retention_days NULL = the AUDIT_RETENTION_DAYS config/env default. No
+    secrets here (syslog has no credentials; the CA bundle is a file path)."""
+    __tablename__ = "audit_config"
+    id               = db.Column(db.Integer, primary_key=True)
+    retention_days   = db.Column(db.Integer)
+    syslog_enabled   = db.Column(db.Boolean, default=False)
+    syslog_host      = db.Column(db.String(253))
+    syslog_port      = db.Column(db.Integer, default=514)
+    syslog_protocol  = db.Column(db.String(8), default="udp")
+    syslog_ca_path   = db.Column(db.String(512))
+    syslog_verify_cert = db.Column(db.Boolean, default=True)
+    syslog_facility  = db.Column(db.String(10), default="local4")
+    syslog_app_name  = db.Column(db.String(48), default="pwnbroker")
+    updated_at       = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class TimeConfig(db.Model):

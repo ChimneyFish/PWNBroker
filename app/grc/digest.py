@@ -31,11 +31,12 @@ def _links(app):
         "acceptances": base + url_for("grc.risks", status="all", acceptance="expiring"),
         "reopened": base + url_for("grc.risks", status="all", acceptance="expired"),
         "my_controls": base + url_for("grc.compliance"),
+        "activity": base + url_for("activity.index"),
     }
 
 
 def _empty_bucket():
-    return {"overdue": [], "due_soon": [], "acceptances": [], "reopened": []}
+    return {"overdue": [], "due_soon": [], "acceptances": [], "reopened": [], "audit": []}
 
 
 def collect_pending(now=None):
@@ -47,7 +48,7 @@ def collect_pending(now=None):
     inside an app context."""
     from datetime import timedelta
     from sqlalchemy.orm import selectinload
-    from ..models import ComplianceControl, Policy, RiskEntry
+    from ..models import ComplianceControl, Policy, RiskEntry, User
     from .review_status import review_state, RISK_ACTIVE_STATUSES, KIND_ACCEPTANCE
     from .risk_acceptance import DIGEST_REOPENED_HOURS
 
@@ -84,10 +85,29 @@ def collect_pending(now=None):
               .order_by(RiskEntry.acceptance_expired_at).all()):
         pending.setdefault(r.owner_id, _empty_bucket())["reopened"].append(r)
 
+    # Spec 08: a failed audit chain verification goes to every active admin
+    # while it stays failed.
+    for line in _audit_chain_lines():
+        for (uid,) in (User.query.with_entities(User.id)
+                       .filter(User.role == "admin", User.active.isnot(False)).all()):
+            pending.setdefault(uid, _empty_bucket())["audit"].append(line)
+
     for bucket in pending.values():
         for key in ("overdue", "due_soon", "acceptances"):
             bucket[key].sort(key=lambda i: i["state"]["date"])
     return pending
+
+
+def _audit_chain_lines():
+    """[sentence] when the last audit chain verification failed, else []."""
+    from ..models import AuditChainState
+    from ..extensions import db
+    st = db.session.get(AuditChainState, 1)
+    if st is None or st.last_verify_ok is not False:
+        return []
+    when = st.last_verified_at.strftime("%Y-%m-%d %H:%M UTC") if st.last_verified_at else "?"
+    return [f"Audit log integrity check FAILED ({st.last_verify_reason or 'unknown'}, {when}): "
+            f"{st.last_verify_error or 'see Activity'}"]
 
 
 def _line(item, links):
@@ -130,9 +150,18 @@ def build_digest(user, bucket, links):
         parts.append(f"{n_acc} acceptance{'s' if n_acc != 1 else ''} expiring")
     if n_reopen:
         parts.append(f"{n_reopen} reopened")
-    subject = f"[PWNBroker] GRC reviews: {', '.join(parts)}"
-    lines = [f"Hello {user.username},", "",
-             "These GRC items you own need attention in PWNBroker:", ""]
+    audit = bucket.get("audit") or []
+    grc_items = bool(parts)
+    if audit and not grc_items:
+        # QA-08 L7: only the integrity failure, no GRC items: say just that.
+        subject = "[PWNBroker] Audit log integrity check FAILED"
+        intro = "The PWNBroker audit log integrity check has failed:"
+    else:
+        if audit:
+            parts.insert(0, "audit log integrity FAILED")
+        subject = f"[PWNBroker] GRC reviews: {', '.join(parts)}"
+        intro = "These GRC items you own need attention in PWNBroker:"
+    lines = [f"Hello {user.username},", "", intro, ""]
     for title, key in (("Overdue", "overdue"), ("Due soon", "due_soon")):
         if not bucket[key]:
             continue
@@ -153,8 +182,19 @@ def build_digest(user, bucket, links):
         for risk in reopened:
             lines += _reopened_line(risk, links)
         lines.append("")
-    lines += [f"Your controls: {links['my_controls']}", "",
-              "Sent daily by PWNBroker while you have overdue or due-soon items."]
+    if audit:
+        title = "Audit log integrity"
+        lines += [title, "-" * len(title)]
+        lines += [f"  - {a}" for a in audit]
+        lines += [f"    {links['activity']}", ""]
+    if grc_items:
+        lines += [f"Your controls: {links['my_controls']}", ""]
+    reasons = []
+    if grc_items:
+        reasons.append("you have overdue or due-soon items")
+    if audit:
+        reasons.append("the audit log integrity check is failing")
+    lines.append(f"Sent daily by PWNBroker while {' or '.join(reasons)}.")
     return subject, "\n".join(lines)
 
 

@@ -201,7 +201,22 @@ def register_jobs(app):
         replace_existing=True,
     )
 
+    # Audit chain verification (spec 08): daily 02:30 app timezone, full
+    # walk; the result goes to AuditChainState, a failure is itself logged
+    # (audit.verify_failed) and reaches the admins' owner digest.
+    scheduler.add_job(
+        id=AUDIT_VERIFY_JOB_ID,
+        func=licensed_job(app, _run_audit_chain_verify),
+        args=[app],
+        trigger=_audit_verify_trigger(app),
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
 
+
+AUDIT_VERIFY_JOB_ID = "audit_chain_verify"
+AUDIT_VERIFY_HOUR, AUDIT_VERIFY_MINUTE = 2, 30
 VULN_PRIORITY_JOB_ID = "vuln_priority_refresh"
 VULN_PRIORITY_HOUR, VULN_PRIORITY_MINUTE = 3, 30
 RISK_ACCEPTANCE_JOB_ID = "risk_acceptance_expiry"
@@ -256,6 +271,39 @@ def reschedule_vuln_metrics_snapshot(app):
             scheduler.reschedule_job(VULN_METRICS_JOB_ID, trigger=_vuln_metrics_trigger(app))
     except Exception as e:
         app.logger.warning("Could not reschedule %s: %s", VULN_METRICS_JOB_ID, e)
+
+
+def _audit_verify_trigger(app):
+    from zoneinfo import ZoneInfo
+    from apscheduler.triggers.cron import CronTrigger
+    return CronTrigger(hour=AUDIT_VERIFY_HOUR, minute=AUDIT_VERIFY_MINUTE,
+                       timezone=ZoneInfo(_app_tz_name(app)))
+
+
+def reschedule_audit_chain_verify(app):
+    """Re-pin the chain verification to 02:30 in the (possibly changed) app
+    timezone. Best effort, like reschedule_grc_digest."""
+    try:
+        if scheduler.get_job(AUDIT_VERIFY_JOB_ID) is not None:
+            scheduler.reschedule_job(AUDIT_VERIFY_JOB_ID, trigger=_audit_verify_trigger(app))
+    except Exception as e:
+        app.logger.warning("Could not reschedule %s: %s", AUDIT_VERIFY_JOB_ID, e)
+
+
+def run_audit_chain_verify(app, now=None):
+    """The job body, callable directly (tests, manual runs)."""
+    with app.app_context():
+        from ..audit_chain import run_verification
+        return run_verification(full=True, source="scheduled", now=now)
+
+
+def _run_audit_chain_verify(app):
+    try:
+        run_audit_chain_verify(app)
+    except Exception as e:
+        with app.app_context():
+            db.session.rollback()
+        app.logger.error(f"Audit chain verification job failed: {e}")
 
 
 def _vuln_priority_trigger(app):

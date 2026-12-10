@@ -3,12 +3,163 @@
 {% block page_title %}Activity Log{% endblock %}
 
 {% block header_actions %}
-<button class="btn btn-sm btn-outline-danger" onclick="clearOld()" title="Remove old entries">
+<button type="button" class="btn btn-sm btn-outline-danger" data-toggle="modal" data-target="#clearModal" title="Remove old entries">
   <i class="bi bi-trash me-1"></i>Clear Old
 </button>
 {% endblock %}
 
 {% block content %}
+
+{#- Audit integrity panel (spec 08). Context: chain_state, retention_days, syslog_status. -#}
+{% set cs = chain_state or {} %}
+{% set ss = syslog_status or {} %}
+{% set floor_days = (retention_days or 365) | int %}
+{% if not cs.last_verified_at %}{% set chain_st = 'never' %}{% elif cs.ok %}{% set chain_st = 'ok' %}{% else %}{% set chain_st = 'failed' %}{% endif %}
+{% set reason_labels = {
+  'hash_mismatch': 'An entry was modified after it was written.',
+  'broken_link':   'The link to the previous entry is broken (entry removed or reordered).',
+  'gap':           'Entries are missing from the sequence.',
+  'unchained':     'An entry was written without a hash.',
+} %}
+{% set findings = cs.findings or [] %}
+{% set ack_count = (cs.acknowledged or 0) | int %}
+{% set max_findings = 10 %}
+{#- Where a finding is. Keep in sync with where() in static/js/audit_integrity.js.
+    gap: the id is the NEXT row's id -> "seq 5 missing (before id 6)".
+    no seq (unchained row written without one) -> "id 31 (no seq)". -#}
+{% macro where(seq, row_id, reason=none) -%}
+  {%- set has_seq = seq is defined and seq is not none -%}
+  {%- set has_id = row_id is defined and row_id is not none -%}
+  {%- if not has_seq -%}id {{ row_id }} (no seq)
+  {%- elif reason == 'gap' -%}seq {{ seq }} missing{% if has_id %} (before id {{ row_id }}){% endif %}
+  {%- elif has_id -%}seq {{ seq }}, id {{ row_id }}
+  {%- else -%}seq {{ seq }} (entry missing)
+  {%- endif -%}
+{%- endmacro %}
+<div class="form-card mb-6" id="audit-integrity">
+  <div class="flex items-center justify-between flex-wrap gap-3 mb-4">
+    <h5 class="font-bold mb-0"><i class="bi bi-shield-lock me-2" style="color:var(--accent)"></i>Audit Log Integrity</h5>
+    <div class="flex items-center gap-3">
+      <span id="verify-result" class="small" role="status" aria-live="polite"></span>
+      <button type="button" class="btn btn-sm btn-outline-info" id="btn-verify-chain" data-url="/activity/verify">
+        <i class="bi bi-patch-check me-1"></i>Verify now
+      </button>
+    </div>
+  </div>
+
+  {% if cs.rebuilt %}
+  {% set rebuilt_at = cs.rebuilt if cs.rebuilt.strftime is defined else cs.rebuilt_at %}
+  <div class="alert alert-warning small mb-4" id="chain-rebuilt" role="alert" style="justify-content:flex-start">
+    <span><i class="bi bi-exclamation-triangle me-2"></i>Chain state was rebuilt{% if rebuilt_at %} on {{ rebuilt_at | localdt('%Y-%m-%d %H:%M') }}{% endif %}; entries may have been removed.</span>
+  </div>
+  {% endif %}
+
+  <div class="row g-3">
+    <!-- Chain status -->
+    <div class="col-md-4">
+      <div class="p-4 rounded h-full" style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+        <div class="small text-muted mb-1">HASH CHAIN</div>
+        <div id="chain-status" data-state="{{ chain_st }}">
+          {% if chain_st == 'ok' %}
+            <span class="badge bg-success"><i class="bi bi-check-circle me-1"></i>OK</span>
+            {% if ack_count > 0 %}<span class="small" style="color:#15803d">({{ ack_count }} acknowledged exception{{ '' if ack_count == 1 else 's' }})</span>{% endif %}
+          {% elif chain_st == 'failed' %}
+            <span class="badge bg-danger"><i class="bi bi-x-octagon me-1"></i>FAILED</span>
+          {% else %}
+            <span class="badge bg-secondary">Never verified</span>
+          {% endif %}
+        </div>
+        <div id="chain-failure" class="small mt-2" style="color:#c62828">
+          {%- if chain_st == 'failed' and not findings -%}
+            {% if (cs.first_bad_seq is defined and cs.first_bad_seq is not none) or cs.first_bad_id %}First bad entry: {{ where(cs.first_bad_seq, cs.first_bad_id, cs.error) }}.{% endif %}
+            {% if cs.error %}{{ reason_labels.get(cs.error, cs.error) }}{% endif %}
+          {%- endif -%}
+        </div>
+        <ul id="chain-findings" class="list-unstyled small mt-2 mb-0" data-ack-url="/activity/verify/ack">
+          {% if chain_st == 'failed' %}
+          {% for f in findings[:max_findings] %}
+          {% set f_seq = f.seq if f.seq is not none else '' %}{% set f_key = f.id if f.id is not none else 's' ~ f_seq %}
+          <li class="chain-finding mb-2" data-seq="{{ f_seq }}" data-row-id="{{ f.id if f.id is not none else '' }}">
+            <div style="color:#c62828">
+              <span class="font-semibold">{{ where(f.seq, f.id, f.reason) }}:</span>
+              {{ reason_labels.get(f.reason, f.reason) }}
+              {% if f.acknowledgeable %}<button type="button" class="btn btn-sm btn-outline-secondary ms-1 btn-ack-open" style="padding:0 .4rem;font-size:.7rem">Acknowledge…</button>{% endif %}
+            </div>
+            {% if f.acknowledgeable %}
+            <form class="ack-form mt-2" hidden data-seq="{{ f_seq }}" data-row-id="{{ f.id if f.id is not none else '' }}">
+              <label class="form-label small text-muted mb-1" for="ack-reason-{{ f_key }}">Why is this entry expected to be unchained?</label>
+              <input type="text" id="ack-reason-{{ f_key }}" name="reason" class="form-control form-control-sm" required maxlength="500" autocomplete="off">
+              <div class="flex items-center gap-2 mt-2">
+                <button type="submit" class="btn btn-sm btn-primary btn-ack-submit" disabled>Acknowledge</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary btn-ack-cancel">Cancel</button>
+              </div>
+              <div class="ack-error small mt-1" style="color:#c62828" role="alert"></div>
+            </form>
+            {% endif %}
+          </li>
+          {% endfor %}
+          {% if findings | length > max_findings %}
+          <li class="text-muted" id="chain-findings-more">+{{ findings | length - max_findings }} more</li>
+          {% endif %}
+          {% endif %}
+        </ul>
+        <div class="small text-muted mt-2">
+          Last verified:
+          <span id="chain-last-verified">{% if cs.last_verified_at %}{{ cs.last_verified_at | localdt('%Y-%m-%d %H:%M') }}{% else %}never{% endif %}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Retention -->
+    <div class="col-md-4">
+      <div class="p-4 rounded h-full" style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+        <div class="small text-muted mb-1">RETENTION</div>
+        <div class="font-semibold" id="retention-days">{{ floor_days }} days</div>
+        <div class="small text-muted mt-2">
+          Entries younger than this can't be cleared.
+          <a href="{{ url_for('settings.index') }}#audit">Change</a>
+        </div>
+      </div>
+    </div>
+
+    <!-- Syslog -->
+    <div class="col-md-4">
+      <div class="p-4 rounded h-full" style="background:rgba(11,42,79,0.03);border:1px solid var(--border-color)">
+        <div class="small text-muted mb-1">SYSLOG FORWARDING</div>
+        <div id="syslog-status">
+          {% if not ss.enabled %}
+            <span class="badge bg-secondary">Off</span>
+          {% elif ss.ok is sameas false %}
+            <span class="badge bg-danger"><i class="bi bi-exclamation-triangle me-1"></i>Errors</span>
+          {% elif ss.ok %}
+            <span class="badge bg-success"><i class="bi bi-broadcast me-1"></i>Forwarding</span>
+          {% else %}
+            <span class="badge" style="background:rgba(11,42,79,0.08);color:#0b2a4f;border:1px solid rgba(11,42,79,0.2)">Enabled, nothing sent yet</span>
+          {% endif %}
+        </div>
+        {% if ss.enabled %}
+        <div class="small mt-2{% if not ss.dropped %} text-muted{% endif %}" id="syslog-dropped"{% if ss.dropped %} style="color:#b45309"{% endif %}>
+          {{ ss.dropped or 0 }} entr{{ 'y' if (ss.dropped or 0) == 1 else 'ies' }} dropped (queue full)
+        </div>
+        {% if ss.last_error %}
+        <div class="small mt-1 text-break" style="color:#c62828">Last error: {{ ss.last_error }}</div>
+        {% endif %}
+        {% else %}
+        <div class="small text-muted mt-2"><a href="{{ url_for('settings.index') }}#audit">Configure</a> to send a copy of every entry to your SIEM.</div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="small text-muted mt-4" id="chain-anchor-note">
+    <i class="bi bi-info-circle me-1"></i>
+    {% if cs.anchor_at %}
+      Chain starts {{ cs.anchor_at | localdt('%Y-%m-%d %H:%M') }}; earlier entries are not integrity-protected.
+    {% else %}
+      No chained entries yet. Entries are protected from the first one written after this feature was enabled.
+    {% endif %}
+  </div>
+</div>
 
 <!-- Filter bar -->
 <div class="form-card mb-6">
@@ -125,27 +276,31 @@
 {% endif %}
 
 <!-- Clear old modal -->
+{#- Only offer windows at or above the retention floor; the server enforces it too. -#}
+{% set base_opts = [30, 60, 90, 180, 365, 730, 1095, 1825] %}
+{% set opt_labels = {365: '1 year', 730: '2 years', 1095: '3 years', 1825: '5 years', 2555: '7 years'} %}
+{% set clear_opts = purge_day_options if purge_day_options else ([] if floor_days in base_opts else [floor_days]) + base_opts | select('ge', floor_days) | list %}
 <div class="modal fade" id="clearModal" tabindex="-1">
   <div class="modal-dialog modal-sm">
     <div class="modal-content" style="background:var(--bg-card);border:1px solid var(--border-color)">
       <div class="modal-header" style="border-color:var(--border-color)">
         <h6 class="modal-title">Clear Old Entries</h6>
-        <button type="button" class="btn-close btn-close-white" data-dismiss="modal"></button>
+        <button type="button" class="btn-close" data-dismiss="modal" aria-label="Close"></button>
       </div>
       <div class="modal-body">
-        <label class="form-label small text-muted">Delete entries older than</label>
+        <label class="form-label small text-muted" for="clear-days">Delete entries older than</label>
         <select id="clear-days" class="form-select form-select-sm"
                 style="background:var(--bg-input);color:var(--text);border-color:var(--border-color)">
-          <option value="30">30 days</option>
-          <option value="60">60 days</option>
-          <option value="90" selected>90 days</option>
-          <option value="180">180 days</option>
-          <option value="365">1 year</option>
+          {% for d in clear_opts %}
+          <option value="{{ d }}" {% if loop.first %}selected{% endif %}>{{ opt_labels.get(d, d ~ ' days') }}</option>
+          {% endfor %}
         </select>
+        <div class="form-text text-muted">Retention floor is {{ floor_days }} days. The purge is logged and the hash chain stays verifiable.</div>
+        <div id="clear-error" class="alert alert-danger small mt-3 mb-0 py-2" role="alert" hidden></div>
       </div>
       <div class="modal-footer" style="border-color:var(--border-color)">
         <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-danger btn-sm" onclick="confirmClear()">Clear</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-clear" data-url="/activity/clear">Clear</button>
       </div>
     </div>
   </div>
@@ -154,23 +309,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-const clearModal = new bootstrap.Modal(document.getElementById('clearModal'));
-
-function clearOld() { clearModal.show(); }
-
-async function confirmClear() {
-  const days = document.getElementById('clear-days').value;
-  const fd   = new FormData();
-  fd.append('days', days);
-  const res  = await fetch('/activity/clear', {method: 'POST', body: fd});
-  const data = await res.json();
-  if (res.ok && data.ok) {
-    clearModal.hide();
-    window.location.reload();
-  } else {
-    alert(data.error || 'Could not clear the audit log.');
-  }
-}
-</script>
+<script src="{{ url_for('static', filename='js/audit_integrity.js') }}"></script>
 {% endblock %}
