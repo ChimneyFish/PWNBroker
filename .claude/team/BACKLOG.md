@@ -34,6 +34,9 @@ Bugs:
 | 13 | Cross-framework crosswalk, CSF 2.0 hub (open mappings) | M | 10 |
 | 14 | Agent OS-package vuln detection (OSV distro data) | L | 7 |
 
+## Done (2026-12-10, #8)
+- **#8 Audit log integrity**. Spec `specs/08-audit-log-integrity.md` plus addendum. SHA-256 chain, a 365-day retention floor, syslog forwarding (RFC 5424), acknowledge for `unchained` findings only, and user-management actions audited. Linda: 3 QA rounds; the final R3-L1 fixed by the lead. Committed `470bbd1`. Merged into main 2026-12-10 (2288 tests pass).
+
 ## Done (2026-12-10, #7)
 - **#7 Fix First priority**. Spec `specs/07-fix-first-priority.md`. It uses CISA's SSVC coordinator table (36 rows, verified by Linda against CERT/CC). Ranking only. Linda PASS WITH ISSUES; the 3 lows fixed by the lead. Committed `613a909`. Merged into main (2134 tests pass).
 
@@ -41,7 +44,6 @@ Bugs:
 - **H2 hardening (B1–B4)**: spec `specs/H2-hardening-round-2.md`. Baloo built it; Linda PASS WITH ISSUES; M1 and L1–L3 fixed (L1 lead decision: RS.CO-02, ID.AM-02 and CIS-02 not auto-assessed). Suite 1745 passed. Committed `cdb23e1`. Merged into main 2026-12-09 (1745 tests pass).
 
 ## In build (2026-12-09)
-- **#8 Audit log integrity**: spec `specs/08-audit-log-integrity.md`. Branch `feat/08-audit-integrity`. Built in parallel with #7, merged one after the other.
 
 ## Approved
 Batch 2 (user, 2026-12-09): bugs B1–B4 first as a hardening round, then #7 Fix First, #8 Audit log integrity, #9 Encrypted full backup and #10 Control monitoring v2. Jira sync, the coverage view, the crosswalk and agent package vulns were not picked, so they stay proposed.
