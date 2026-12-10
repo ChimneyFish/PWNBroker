@@ -43,11 +43,12 @@ Bugs:
 ## Done (2026-12-09, H2)
 - **H2 hardening (B1–B4)**: spec `specs/H2-hardening-round-2.md`. Baloo built it; Linda PASS WITH ISSUES; M1 and L1–L3 fixed (L1 lead decision: RS.CO-02, ID.AM-02 and CIS-02 not auto-assessed). Suite 1745 passed. Committed `cdb23e1`. Merged into main 2026-12-09 (1745 tests pass).
 
-## In build (2026-12-09)
+## In build (2026-12-10)
+- **#9 Settings backup gap-fill** (rescoped by the user 2026-12-10: no full backup). The existing Settings → Backup now also carries the audit log settings (retention, syslog) and the SLA policy. Same validation as their forms; an SLA restore recomputes due dates under the ticket lock; a bad section is skipped with a warning so the API keys still restore. Passphrase kept (the file holds SSH/AD credentials); manual export only, no scheduled job. Scheduled scans/reports and mailbox opt-outs were not picked. Built by the lead on `feat/09-settings-backup`.
 
 ## Approved
-Batch 2 (user, 2026-12-09): bugs B1–B4 first as a hardening round, then #7 Fix First, #8 Audit log integrity, #9 Encrypted full backup and #10 Control monitoring v2. Jira sync, the coverage view, the crosswalk and agent package vulns were not picked, so they stay proposed.
-Decisions: Fix First is ranking only (it never changes the SLA); backups include the encryption key, wrapped with the backup passphrase.
+Batch 2 (user, 2026-12-09): bugs B1–B4 first as a hardening round, then #7 Fix First, #8 Audit log integrity, #9 Encrypted full backup (later rescoped, see above) and #10 Control monitoring v2. Jira sync, the coverage view, the crosswalk and agent package vulns were not picked, so they stay proposed.
+Decisions: Fix First is ranking only (it never changes the SLA); backups include the encryption key, wrapped with the backup passphrase (superseded 2026-12-10: settings-only backup, no DB or key).
 
 The user approved all six on 2026-12-08, in this build order: #1 → #2 → #3+#4 together → #5 → #6.
 
