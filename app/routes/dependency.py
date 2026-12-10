@@ -78,7 +78,8 @@ def view(scan_id):
                                 severity_order.get(r.severity, 5)))
     atlassian_cfg = AtlassianConfig.query.first()
     jira_enabled = bool(atlassian_cfg and atlassian_cfg.enabled and atlassian_cfg.jira_enabled)
-    existing_tickets = {t.result_id: t for t in scan.jira_tickets.all()}
+    from ..integrations.jira_client import jira_issues_for_results
+    existing_tickets = jira_issues_for_results(scan, results)
     return render_template("dependency/view.html", scan=scan, results=results,
                            jira_enabled=jira_enabled, existing_tickets=existing_tickets)
 
